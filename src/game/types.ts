@@ -8,6 +8,7 @@ export type InputSource = 'pointer' | 'touch' | 'click' | 'keyboard';
 
 export interface InputEventPayload {
   source: InputSource;
+  rawEventType?: string;
   clientX?: number;
   clientY?: number;
 }
@@ -41,4 +42,54 @@ export interface HudSnapshot {
   missReason: MissReason;
   missDetail: string;
   isNewBest: boolean;
+}
+
+export interface DebugPoint {
+  x: number;
+  y: number;
+}
+
+export interface DebugFrameTelemetry {
+  frameCount: number;
+  clockMs: number;
+  rafNowMs: number;
+  state: GameState;
+  sinking: boolean;
+  score: number;
+  arcElapsedMs: number;
+  arcDurationMs: number;
+  ringCenterScreen: DebugPoint;
+  ringRadius: number;
+  ringScale: number;
+  rippleCenterScreen: DebugPoint;
+  rippleRadius: number;
+  hitRangeScale: [number, number];
+  hitRangeRadiusPx: [number, number];
+  hitRangeTimeMs: [number, number];
+  inHitWindow: boolean;
+  viewport: { width: number; height: number; dpr: number };
+}
+
+export interface DebugInputTelemetry {
+  seq: number;
+  frameCount: number;
+  clockMs: number;
+  eventType: string;
+  handlerStatus: 'HANDLER FIRED' | 'NO HANDLER';
+  dedupStatus: string;
+  clientPoint: DebugPoint | null;
+  gamePoint: DebugPoint | null;
+  ringCenterScreen: DebugPoint;
+  ringRadius: number;
+  ringScale: number;
+  rippleCenterScreen: DebugPoint;
+  rippleRadius: number;
+  tapToRippleDistPx: number | null;
+  ringToRippleDeltaPx: number;
+  hitThresholdRange: string;
+  result: string;
+  stateBefore: GameState;
+  stateAfter: GameState;
+  scoreBefore: number;
+  scoreAfter: number;
 }

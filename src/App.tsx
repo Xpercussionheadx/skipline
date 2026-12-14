@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DebugPanel } from './components/DebugPanel';
 import { TitleLockup } from './components/TitleLockup';
 import { SkipAudioEngine } from './game/audio';
 import { SkiplineEngine } from './game/engine';
-import { HudSnapshot, InputSource } from './game/types';
+import { DebugFrameTelemetry, DebugInputTelemetry, HudSnapshot, InputSource } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
   state: 'TITLE_MENU',
@@ -77,6 +78,13 @@ export default function App() {
   const lastPointerTimeRef = useRef<number>(0);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [debugFrame, setDebugFrame] = useState<DebugFrameTelemetry | null>(null);
+  const [debugEvents, setDebugEvents] = useState<DebugInputTelemetry[]>([]);
+  const debugEnabled = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('debug') === '1';
+  }, []);
+
   const [muted, setMuted] = useState<boolean>(() => {
     const engine = new SkipAudioEngine();
     audioRef.current = engine;
@@ -96,6 +104,11 @@ export default function App() {
       }
       setHud(snapshot);
     });
+    engine.setDebugHooks(
+      debugEnabled,
+      (frame) => setDebugFrame(frame),
+      (ev) => setDebugEvents((prev) => [ev, ...prev].slice(0, 12))
+    );
     engineRef.current = engine;
     engine.start();
 
@@ -140,20 +153,56 @@ export default function App() {
     engineRef.current?.togglePause();
   }, []);
 
+  const handleStartButtonClick = useCallback((label: string, e: React.MouseEvent<HTMLButtonElement>) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const stateBefore = engine.getState();
+    const scoreBefore = hud.score;
+    engine.startRun();
+    engine.recordDebugInputTrace({
+      eventType: `button(${label})`,
+      handlerStatus: 'HANDLER FIRED',
+      dedupStatus: 'ACCEPTED',
+      clientX: e.clientX,
+      clientY: e.clientY,
+      result: 'START_RUN',
+      stateBefore,
+      stateAfter: engine.getState(),
+      scoreBefore,
+      scoreAfter: 0,
+    });
+  }, [hud.score]);
+
   const dispatchPlaySurfaceInput = useCallback(
-    (source: InputSource, clientX?: number, clientY?: number) => {
+    (source: InputSource, rawEventType: string, clientX?: number, clientY?: number) => {
       const engine = engineRef.current;
       if (!engine) return;
       const currentState = engine.getState();
 
       if (currentState === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
+        engine.recordDebugInputTrace({
+          eventType: rawEventType,
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'IGNORED_GAME_OVER_GUARD',
+          clientX,
+          clientY,
+          result: 'IGNORED',
+        });
         return;
       }
       if (source !== 'keyboard' && currentState !== 'TITLE_MENU' && currentState !== 'PLAYING') {
+        engine.recordDebugInputTrace({
+          eventType: rawEventType,
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'IGNORED_NON_PLAY_STATE',
+          clientX,
+          clientY,
+          result: 'IGNORED',
+        });
         return;
       }
 
-      engine.handleInput({ source, clientX, clientY });
+      engine.handleInput({ source, rawEventType, clientX, clientY });
     },
     []
   );
@@ -168,45 +217,122 @@ export default function App() {
     };
 
     const onTouchStart = (e: TouchEvent) => {
-      if (isButtonTarget(e.target)) return;
+      const touch = e.changedTouches[0];
       const engine = engineRef.current;
+      if (isButtonTarget(e.target)) {
+        engine?.recordDebugInputTrace({
+          eventType: 'touchstart',
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DELEGATED_TO_BUTTON',
+          clientX: touch?.clientX,
+          clientY: touch?.clientY,
+          result: 'BUTTON_PASSTHROUGH',
+        });
+        return;
+      }
       if (!engine) return;
       const state = engine.getState();
-      if (state !== 'TITLE_MENU' && state !== 'PLAYING') return;
+      if (state !== 'TITLE_MENU' && state !== 'PLAYING') {
+        engine.recordDebugInputTrace({
+          eventType: 'touchstart',
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'IGNORED_STATE',
+          clientX: touch?.clientX,
+          clientY: touch?.clientY,
+          result: 'IGNORED',
+        });
+        return;
+      }
 
-      // Prevent synthetic mouse/click compatibility events and browser gestures on play surface
       if (e.cancelable) {
         e.preventDefault();
       }
-      const touch = e.changedTouches[0];
       lastTouchTimeRef.current = performance.now();
-      dispatchPlaySurfaceInput('touch', touch?.clientX, touch?.clientY);
+      dispatchPlaySurfaceInput('touch', 'touchstart', touch?.clientX, touch?.clientY);
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (isButtonTarget(e.target)) return;
       const engine = engineRef.current;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (isButtonTarget(e.target)) {
+        engine?.recordDebugInputTrace({
+          eventType: `pointerdown(${e.pointerType})`,
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DELEGATED_TO_BUTTON',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          result: 'BUTTON_PASSTHROUGH',
+        });
+        return;
+      }
       if (!engine) return;
       const state = engine.getState();
-      if (state !== 'TITLE_MENU' && state !== 'PLAYING') return;
+      if (state !== 'TITLE_MENU' && state !== 'PLAYING') {
+        engine.recordDebugInputTrace({
+          eventType: `pointerdown(${e.pointerType})`,
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'IGNORED_STATE',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          result: 'IGNORED',
+        });
+        return;
+      }
 
       const now = performance.now();
       // Deduplicate compatibility pointerdown fired from the same touch tap
       if (e.pointerType === 'touch' && now - lastTouchTimeRef.current < 120) {
+        engine.recordDebugInputTrace({
+          eventType: `pointerdown(${e.pointerType})`,
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DEDUPED_TOUCH_COMPAT',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          result: 'DEDUPED',
+        });
         return;
       }
       lastPointerTimeRef.current = now;
-      dispatchPlaySurfaceInput('pointer', e.clientX, e.clientY);
+      dispatchPlaySurfaceInput('pointer', `pointerdown(${e.pointerType})`, e.clientX, e.clientY);
     };
 
     const onClick = (e: MouseEvent) => {
-      if (isButtonTarget(e.target)) return;
-      const now = performance.now();
-      if (now - lastTouchTimeRef.current < 450 || now - lastPointerTimeRef.current < 450) {
+      const engine = engineRef.current;
+      if (isButtonTarget(e.target)) {
+        engine?.recordDebugInputTrace({
+          eventType: 'click(button)',
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DELEGATED_TO_BUTTON',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          result: 'BUTTON_CLICK',
+        });
         return;
       }
-      dispatchPlaySurfaceInput('click', e.clientX, e.clientY);
+      const now = performance.now();
+      if (now - lastTouchTimeRef.current < 450) {
+        engine?.recordDebugInputTrace({
+          eventType: 'click',
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DEDUPED_AFTER_TOUCH',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          result: 'DEDUPED',
+        });
+        return;
+      }
+      if (now - lastPointerTimeRef.current < 450) {
+        engine?.recordDebugInputTrace({
+          eventType: 'click',
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DEDUPED_AFTER_POINTER',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          result: 'DEDUPED',
+        });
+        return;
+      }
+      dispatchPlaySurfaceInput('click', 'click', e.clientX, e.clientY);
     };
 
     surface.addEventListener('touchstart', onTouchStart, { passive: false });
@@ -232,7 +358,7 @@ export default function App() {
           return;
         }
         e.preventDefault();
-        dispatchPlaySurfaceInput('keyboard');
+        dispatchPlaySurfaceInput('keyboard', `keydown(${e.code})`);
         return;
       }
 
@@ -266,6 +392,8 @@ export default function App() {
       <div className="absolute inset-0">
         <canvas ref={canvasRef} className="block w-full h-full touch-none" />
       </div>
+
+      {debugEnabled && <DebugPanel frame={debugFrame} events={debugEvents} />}
 
       {/* Unobtrusive Top HUD Perimeter (pointer-events-none wrapper) */}
       <header className="pointer-events-none absolute top-0 left-0 right-0 z-20 flex items-start justify-between px-4 pt-4 sm:px-7 sm:pt-6">
@@ -371,7 +499,7 @@ export default function App() {
           <div className="pointer-events-auto flex flex-col items-center gap-4 mb-2 sm:mb-4">
             <button
               type="button"
-              onClick={() => engineRef.current?.startRun()}
+              onClick={(e) => handleStartButtonClick('Tap to Skip', e)}
               className="min-h-[48px] min-w-[180px] rounded-xl bg-[#5eead4] px-8 py-3 font-display text-base font-semibold tracking-wide text-[#05121d] shadow-[0_8px_28px_rgba(94,234,212,0.28)] transition-transform duration-150 hover:bg-[#7af0de] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap shrink-0 motion-safe-only"
             >
               Tap to Skip
@@ -477,7 +605,7 @@ export default function App() {
             <div className="mt-6 flex flex-col gap-2.5">
               <button
                 type="button"
-                onClick={() => engineRef.current?.startRun()}
+                onClick={(e) => handleStartButtonClick('Play Again', e)}
                 className="min-h-[48px] w-full rounded-xl bg-[#5eead4] px-6 py-3 font-display text-base font-semibold text-[#05121d] shadow-[0_8px_24px_rgba(94,234,212,0.22)] transition-transform duration-150 hover:bg-[#7af0de] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap motion-safe-only"
               >
                 Play Again

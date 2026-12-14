@@ -1,5 +1,7 @@
 import { SkipAudioEngine } from './audio';
 import {
+  DebugFrameTelemetry,
+  DebugInputTelemetry,
   GameState,
   HudSnapshot,
   InputEventPayload,
@@ -79,9 +81,17 @@ export class SkiplineEngine {
 
   // Authoritative single-rAF game clock
   private rafId: number | null = null;
+  private frameCount = 0;
   private lastRafNowMs = 0;
   private clockMs = 0;
   private ambientTime = 0;
+
+  // Optional diagnostics (?debug=1)
+  private debugEnabled = false;
+  private debugEventSeq = 0;
+  private debugLastEmitMs = 0;
+  private onDebugFrame?: (frame: DebugFrameTelemetry) => void;
+  private onDebugEvent?: (event: DebugInputTelemetry) => void;
 
   // Single-path state & stats
   private state: GameState = 'TITLE_MENU';
@@ -385,6 +395,127 @@ export class SkiplineEngine {
     };
   }
 
+  public setDebugHooks(
+    enabled: boolean,
+    onFrame?: (frame: DebugFrameTelemetry) => void,
+    onEvent?: (event: DebugInputTelemetry) => void
+  ): void {
+    this.debugEnabled = enabled;
+    this.onDebugFrame = onFrame;
+    this.onDebugEvent = onEvent;
+    if (enabled) {
+      this.onDebugFrame?.(this.buildDebugFrameSnapshot());
+    }
+  }
+
+  public getDebugFrameSnapshot(): DebugFrameTelemetry {
+    return this.buildDebugFrameSnapshot();
+  }
+
+  private buildDebugFrameSnapshot(timingOverride?: TimingSnapshot): DebugFrameTelemetry {
+    const timing = timingOverride ?? this.computeTimingAt(this.clockMs);
+    const windows = this.getTimingWindowsMs(this.score);
+    const rippleScreenX = this.targetX - this.cameraX;
+    const rippleScreenY = this.targetY;
+    const minRadiusPx = Math.max(4, timing.targetRadius * timing.hitMinScale);
+    const maxRadiusPx = Math.max(4, timing.targetRadius * timing.hitMaxScale);
+
+    return {
+      frameCount: this.frameCount,
+      clockMs: Number(this.clockMs.toFixed(2)),
+      rafNowMs: Number(this.lastRafNowMs.toFixed(2)),
+      state: this.state,
+      sinking: this.sinking,
+      score: this.score,
+      arcElapsedMs: Number(timing.arcElapsedMs.toFixed(2)),
+      arcDurationMs: Number(timing.arcDurationMs.toFixed(2)),
+      ringCenterScreen: {
+        x: Number(rippleScreenX.toFixed(1)),
+        y: Number(rippleScreenY.toFixed(1)),
+      },
+      ringRadius: Number(timing.ringRadius.toFixed(2)),
+      ringScale: Number(timing.ringScale.toFixed(3)),
+      rippleCenterScreen: {
+        x: Number(rippleScreenX.toFixed(1)),
+        y: Number(rippleScreenY.toFixed(1)),
+      },
+      rippleRadius: Number(timing.targetRadius.toFixed(2)),
+      hitRangeScale: [
+        Number(timing.hitMinScale.toFixed(3)),
+        Number(timing.hitMaxScale.toFixed(3)),
+      ],
+      hitRangeRadiusPx: [Number(minRadiusPx.toFixed(1)), Number(maxRadiusPx.toFixed(1))],
+      hitRangeTimeMs: [Number((-windows.earlyMs).toFixed(1)), Number(windows.lateMs.toFixed(1))],
+      inHitWindow: timing.inHitWindow,
+      viewport: { width: this.width, height: this.height, dpr: this.dpr },
+    };
+  }
+
+  public recordDebugInputTrace(params: {
+    eventType: string;
+    handlerStatus: 'HANDLER FIRED' | 'NO HANDLER';
+    dedupStatus: string;
+    clientX?: number;
+    clientY?: number;
+    result: string;
+    stateBefore?: GameState;
+    stateAfter?: GameState;
+    scoreBefore?: number;
+    scoreAfter?: number;
+    timing?: TimingSnapshot;
+  }): void {
+    if (!this.debugEnabled) return;
+
+    const timing = params.timing ?? this.computeTimingAt(this.clockMs);
+    const frame = this.buildDebugFrameSnapshot(timing);
+    const hasClient = typeof params.clientX === 'number' && typeof params.clientY === 'number';
+    const clientPoint = hasClient
+      ? { x: Number(params.clientX!.toFixed(1)), y: Number(params.clientY!.toFixed(1)) }
+      : null;
+    const gamePointRaw = hasClient ? this.clientToGamePoint(params.clientX!, params.clientY!) : null;
+    const gamePoint = gamePointRaw
+      ? { x: Number(gamePointRaw.x.toFixed(1)), y: Number(gamePointRaw.y.toFixed(1)) }
+      : null;
+    const tapToRippleDistPx = gamePointRaw
+      ? Number(
+          Math.hypot(
+            gamePointRaw.x - frame.rippleCenterScreen.x,
+            gamePointRaw.y - frame.rippleCenterScreen.y
+          ).toFixed(1)
+        )
+      : null;
+    const ringToRippleDeltaPx = Number((timing.ringRadius - timing.targetRadius).toFixed(2));
+    const hitThresholdRange = `scale[${frame.hitRangeScale[0]}..${frame.hitRangeScale[1]}] r[${frame.hitRangeRadiusPx[0]}..${frame.hitRangeRadiusPx[1]}px] dt[${frame.hitRangeTimeMs[0]}..+${frame.hitRangeTimeMs[1]}ms]`;
+
+    const trace: DebugInputTelemetry = {
+      seq: ++this.debugEventSeq,
+      frameCount: this.frameCount,
+      clockMs: Number(timing.clockMs.toFixed(2)),
+      eventType: params.eventType,
+      handlerStatus: params.handlerStatus,
+      dedupStatus: params.dedupStatus,
+      clientPoint,
+      gamePoint,
+      ringCenterScreen: frame.ringCenterScreen,
+      ringRadius: frame.ringRadius,
+      ringScale: frame.ringScale,
+      rippleCenterScreen: frame.rippleCenterScreen,
+      rippleRadius: frame.rippleRadius,
+      tapToRippleDistPx,
+      ringToRippleDeltaPx,
+      hitThresholdRange,
+      result: params.result,
+      stateBefore: params.stateBefore ?? this.state,
+      stateAfter: params.stateAfter ?? this.state,
+      scoreBefore: params.scoreBefore ?? this.score,
+      scoreAfter: params.scoreAfter ?? this.score,
+    };
+
+    console.log('[SKIPLINE:DEBUG]', trace);
+    this.onDebugEvent?.(trace);
+    this.onDebugFrame?.(frame);
+  }
+
   public getState(): GameState {
     return this.state;
   }
@@ -393,6 +524,7 @@ export class SkiplineEngine {
     if (this.rafId !== null) return;
     this.lastRafNowMs = performance.now();
     const tick = (now: number) => {
+      this.frameCount += 1;
       const rawDt = (now - this.lastRafNowMs) / 1000;
       this.lastRafNowMs = now;
       const dt = Math.min(Math.max(rawDt, 0), 0.05);
@@ -404,6 +536,12 @@ export class SkiplineEngine {
       }
 
       this.render();
+
+      if (this.debugEnabled && now - this.debugLastEmitMs >= 65) {
+        this.debugLastEmitMs = now;
+        this.onDebugFrame?.(this.buildDebugFrameSnapshot());
+      }
+
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);
@@ -417,7 +555,18 @@ export class SkiplineEngine {
   }
 
   private transitionToState(nextState: GameState): void {
+    const prevState = this.state;
     this.state = nextState;
+    if (this.debugEnabled && prevState !== nextState) {
+      console.log('[SKIPLINE:DEBUG] state_transition', {
+        frameCount: this.frameCount,
+        clockMs: Number(this.clockMs.toFixed(2)),
+        from: prevState,
+        to: nextState,
+        score: this.score,
+        missReason: this.missReason,
+      });
+    }
     this.emitHud();
   }
 
@@ -489,18 +638,57 @@ export class SkiplineEngine {
    */
   public handleInput(payload: InputEventPayload): void {
     this.audio.unlock();
+    const stateBefore = this.state;
+    const scoreBefore = this.score;
+    const eventLabel = payload.rawEventType ?? payload.source;
 
     if (this.state === 'TITLE_MENU' || this.state === 'GAME_OVER') {
       this.startRun();
+      this.recordDebugInputTrace({
+        eventType: eventLabel,
+        handlerStatus: 'HANDLER FIRED',
+        dedupStatus: 'ACCEPTED',
+        clientX: payload.clientX,
+        clientY: payload.clientY,
+        result: 'START_RUN',
+        stateBefore,
+        stateAfter: this.state,
+        scoreBefore,
+        scoreAfter: this.score,
+      });
       return;
     }
 
     if (this.state === 'PAUSED') {
       this.togglePause();
+      this.recordDebugInputTrace({
+        eventType: eventLabel,
+        handlerStatus: 'HANDLER FIRED',
+        dedupStatus: 'ACCEPTED',
+        clientX: payload.clientX,
+        clientY: payload.clientY,
+        result: 'RESUME',
+        stateBefore,
+        stateAfter: this.state,
+        scoreBefore,
+        scoreAfter: this.score,
+      });
       return;
     }
 
     if (this.state !== 'PLAYING' || this.sinking) {
+      this.recordDebugInputTrace({
+        eventType: eventLabel,
+        handlerStatus: 'NO HANDLER',
+        dedupStatus: this.sinking ? 'IGNORED_SINKING' : 'IGNORED_STATE',
+        clientX: payload.clientX,
+        clientY: payload.clientY,
+        result: 'IGNORED',
+        stateBefore,
+        stateAfter: this.state,
+        scoreBefore,
+        scoreAfter: this.score,
+      });
       return;
     }
 
@@ -524,16 +712,47 @@ export class SkiplineEngine {
 
     // Ignore accidental ultra-early double-tap right at arc launch (< 110ms)
     if (timing.arcElapsedMs < 110) {
+      this.recordDebugInputTrace({
+        eventType: eventLabel,
+        handlerStatus: 'HANDLER FIRED',
+        dedupStatus: 'ACCEPTED_LAUNCH_DEBOUNCE',
+        clientX: payload.clientX,
+        clientY: payload.clientY,
+        result: 'DEBOUNCED_LAUNCH',
+        stateBefore,
+        stateAfter: this.state,
+        scoreBefore,
+        scoreAfter: this.score,
+        timing,
+      });
       return;
     }
 
+    let result = '';
     if (timing.inHitWindow) {
+      result = timing.inPerfectBand ? 'HIT_PERFECT' : 'HIT_GOOD';
       this.resolveSkipHit(timing);
     } else if (timing.ringScale > timing.hitMaxScale) {
+      result = 'MISS_TOO_EARLY';
       this.resolveMiss('Too early', timing);
     } else {
+      result = 'MISS_TOO_LATE';
       this.resolveMiss('Too late', timing);
     }
+
+    this.recordDebugInputTrace({
+      eventType: eventLabel,
+      handlerStatus: 'HANDLER FIRED',
+      dedupStatus: 'ACCEPTED',
+      clientX: payload.clientX,
+      clientY: payload.clientY,
+      result,
+      stateBefore,
+      stateAfter: this.state,
+      scoreBefore,
+      scoreAfter: this.score,
+      timing,
+    });
   }
 
   private resolveSkipHit(timing: TimingSnapshot): void {
@@ -800,7 +1019,20 @@ export class SkiplineEngine {
     this.currentTiming = timing;
 
     if (timing.isExpired) {
+      const stateBefore = this.state;
+      const scoreBefore = this.score;
       this.resolveMiss('Too late', timing);
+      this.recordDebugInputTrace({
+        eventType: 'rAF_TIMEOUT',
+        handlerStatus: 'HANDLER FIRED',
+        dedupStatus: 'N/A (ARC_EXPIRED)',
+        result: 'MISS_TOO_LATE_EXPIRED',
+        stateBefore,
+        stateAfter: this.state,
+        scoreBefore,
+        scoreAfter: this.score,
+        timing,
+      });
       return;
     }
 
