@@ -11,6 +11,7 @@ export interface InputEventPayload {
   rawEventType?: string;
   clientX?: number;
   clientY?: number;
+  eventTarget?: string;
 }
 
 export interface TimingSnapshot {
@@ -75,6 +76,7 @@ export interface DebugInputTelemetry {
   frameCount: number;
   clockMs: number;
   eventType: string;
+  eventTarget?: string;
   handlerStatus: 'HANDLER FIRED' | 'NO HANDLER';
   dedupStatus: string;
   clientPoint: DebugPoint | null;

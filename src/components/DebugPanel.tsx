@@ -61,6 +61,9 @@ export function DebugPanel({ frame, events }: DebugPanelProps) {
             </span>
             <span className="text-slate-300">{latest.dedupStatus}</span>
           </div>
+          {latest.eventTarget && (
+            <div className="text-cyan-300/90 truncate">target: {latest.eventTarget}</div>
+          )}
           <div>
             client:{latest.clientPoint ? `(${latest.clientPoint.x},${latest.clientPoint.y})` : 'n/a'} →
             game:{latest.gamePoint ? `(${latest.gamePoint.x},${latest.gamePoint.y})` : 'n/a'}
@@ -80,8 +83,9 @@ export function DebugPanel({ frame, events }: DebugPanelProps) {
         <div className="mt-1.5 border-t border-slate-500/20 pt-1 text-[10px] text-slate-400 space-y-0.5">
           {events.slice(1, 4).map((ev) => (
             <div key={ev.seq} className="truncate">
-              #{ev.seq} {ev.eventType} [{ev.handlerStatus}] {ev.dedupStatus} → {ev.result} (
-              {ev.scoreBefore}→{ev.scoreAfter})
+              #{ev.seq} {ev.eventType} [{ev.handlerStatus}] {ev.dedupStatus}
+              {ev.eventTarget ? ` @${ev.eventTarget}` : ''} → {ev.result} ({ev.scoreBefore}→
+              {ev.scoreAfter})
             </div>
           ))}
         </div>

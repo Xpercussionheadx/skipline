@@ -68,13 +68,14 @@ function PauseIcon() {
 }
 
 export default function App() {
-  const surfaceRef = useRef<HTMLElement | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<SkiplineEngine | null>(null);
   const audioRef = useRef<SkipAudioEngine | null>(null);
 
   const gameOverTimeRef = useRef<number>(0);
   const lastTouchTimeRef = useRef<number>(0);
+  const lastTouchPointerTimeRef = useRef<number>(0);
   const lastPointerTimeRef = useRef<number>(0);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
@@ -146,14 +147,38 @@ export default function App() {
     if (!audio) return;
     const nextMuted = audio.toggleMute();
     setMuted(nextMuted);
+    engineRef.current?.recordDebugInputTrace({
+      eventType: 'button(Mute)',
+      eventTarget: 'BUTTON[Mute]',
+      handlerStatus: 'HANDLER FIRED',
+      dedupStatus: 'CONTROL_ACTION',
+      clientX: e?.clientX,
+      clientY: e?.clientY,
+      result: nextMuted ? 'MUTED' : 'UNMUTED',
+    });
   }, []);
 
   const handleTogglePause = useCallback((e?: React.MouseEvent<HTMLButtonElement>) => {
     e?.currentTarget.blur();
-    engineRef.current?.togglePause();
+    const engine = engineRef.current;
+    if (!engine) return;
+    const stateBefore = engine.getState();
+    engine.togglePause();
+    engine.recordDebugInputTrace({
+      eventType: 'button(Pause)',
+      eventTarget: 'BUTTON[Pause]',
+      handlerStatus: 'HANDLER FIRED',
+      dedupStatus: 'CONTROL_ACTION',
+      clientX: e?.clientX,
+      clientY: e?.clientY,
+      result: engine.getState() === 'PAUSED' ? 'PAUSED' : 'RESUMED',
+      stateBefore,
+      stateAfter: engine.getState(),
+    });
   }, []);
 
   const handleStartButtonClick = useCallback((label: string, e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
     const engine = engineRef.current;
     if (!engine) return;
     const stateBefore = engine.getState();
@@ -161,8 +186,9 @@ export default function App() {
     engine.startRun();
     engine.recordDebugInputTrace({
       eventType: `button(${label})`,
+      eventTarget: `BUTTON[${label}]`,
       handlerStatus: 'HANDLER FIRED',
-      dedupStatus: 'ACCEPTED',
+      dedupStatus: 'CONTROL_START',
       clientX: e.clientX,
       clientY: e.clientY,
       result: 'START_RUN',
@@ -174,7 +200,13 @@ export default function App() {
   }, [hud.score]);
 
   const dispatchPlaySurfaceInput = useCallback(
-    (source: InputSource, rawEventType: string, clientX?: number, clientY?: number) => {
+    (
+      source: InputSource,
+      rawEventType: string,
+      clientX?: number,
+      clientY?: number,
+      eventTarget?: string
+    ) => {
       const engine = engineRef.current;
       if (!engine) return;
       const currentState = engine.getState();
@@ -182,6 +214,7 @@ export default function App() {
       if (currentState === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
         engine.recordDebugInputTrace({
           eventType: rawEventType,
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'IGNORED_GAME_OVER_GUARD',
           clientX,
@@ -193,6 +226,7 @@ export default function App() {
       if (source !== 'keyboard' && currentState !== 'TITLE_MENU' && currentState !== 'PLAYING') {
         engine.recordDebugInputTrace({
           eventType: rawEventType,
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'IGNORED_NON_PLAY_STATE',
           clientX,
@@ -202,39 +236,34 @@ export default function App() {
         return;
       }
 
-      engine.handleInput({ source, rawEventType, clientX, clientY });
+      engine.handleInput({ source, rawEventType, clientX, clientY, eventTarget });
     },
     []
   );
 
-  // Bind pointerdown, non-passive touchstart, and compatibility-deduped click on the entire play surface
+  // Bind pointerdown, non-passive touchstart, and compatibility-deduped click directly on surfaceRef (#play-surface)
   useEffect(() => {
     const surface = surfaceRef.current;
     if (!surface) return;
 
-    const isButtonTarget = (target: EventTarget | null): boolean => {
-      return target instanceof Element && Boolean(target.closest('button'));
+    const describeTarget = (target: EventTarget | null): string => {
+      if (!(target instanceof Element)) return String(target);
+      const id = target.id ? `#${target.id}` : '';
+      const inSurface = surface.contains(target) ? 'surface' : 'outside';
+      return `${target.tagName}${id}(${inSurface})`;
     };
 
     const onTouchStart = (e: TouchEvent) => {
       const touch = e.changedTouches[0];
       const engine = engineRef.current;
-      if (isButtonTarget(e.target)) {
-        engine?.recordDebugInputTrace({
-          eventType: 'touchstart',
-          handlerStatus: 'NO HANDLER',
-          dedupStatus: 'DELEGATED_TO_BUTTON',
-          clientX: touch?.clientX,
-          clientY: touch?.clientY,
-          result: 'BUTTON_PASSTHROUGH',
-        });
-        return;
-      }
+      const eventTarget = describeTarget(e.target);
       if (!engine) return;
+
       const state = engine.getState();
       if (state !== 'TITLE_MENU' && state !== 'PLAYING') {
         engine.recordDebugInputTrace({
           eventType: 'touchstart',
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'IGNORED_STATE',
           clientX: touch?.clientX,
@@ -244,32 +273,38 @@ export default function App() {
         return;
       }
 
+      const now = performance.now();
+      if (now - lastTouchPointerTimeRef.current < 120) {
+        engine.recordDebugInputTrace({
+          eventType: 'touchstart',
+          eventTarget,
+          handlerStatus: 'NO HANDLER',
+          dedupStatus: 'DEDUPED_AFTER_POINTER',
+          clientX: touch?.clientX,
+          clientY: touch?.clientY,
+          result: 'DEDUPED',
+        });
+        return;
+      }
+
       if (e.cancelable) {
         e.preventDefault();
       }
-      lastTouchTimeRef.current = performance.now();
-      dispatchPlaySurfaceInput('touch', 'touchstart', touch?.clientX, touch?.clientY);
+      lastTouchTimeRef.current = now;
+      dispatchPlaySurfaceInput('touch', 'touchstart', touch?.clientX, touch?.clientY, eventTarget);
     };
 
     const onPointerDown = (e: PointerEvent) => {
       const engine = engineRef.current;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (isButtonTarget(e.target)) {
-        engine?.recordDebugInputTrace({
-          eventType: `pointerdown(${e.pointerType})`,
-          handlerStatus: 'NO HANDLER',
-          dedupStatus: 'DELEGATED_TO_BUTTON',
-          clientX: e.clientX,
-          clientY: e.clientY,
-          result: 'BUTTON_PASSTHROUGH',
-        });
-        return;
-      }
+      const eventTarget = describeTarget(e.target);
       if (!engine) return;
+
       const state = engine.getState();
       if (state !== 'TITLE_MENU' && state !== 'PLAYING') {
         engine.recordDebugInputTrace({
           eventType: `pointerdown(${e.pointerType})`,
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'IGNORED_STATE',
           clientX: e.clientX,
@@ -280,10 +315,11 @@ export default function App() {
       }
 
       const now = performance.now();
-      // Deduplicate compatibility pointerdown fired from the same touch tap
+      // Deduplicate compatibility pointerdown fired after touchstart on the same tap
       if (e.pointerType === 'touch' && now - lastTouchTimeRef.current < 120) {
         engine.recordDebugInputTrace({
           eventType: `pointerdown(${e.pointerType})`,
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'DEDUPED_TOUCH_COMPAT',
           clientX: e.clientX,
@@ -292,27 +328,27 @@ export default function App() {
         });
         return;
       }
+      if (e.pointerType === 'touch') {
+        lastTouchPointerTimeRef.current = now;
+      }
       lastPointerTimeRef.current = now;
-      dispatchPlaySurfaceInput('pointer', `pointerdown(${e.pointerType})`, e.clientX, e.clientY);
+      dispatchPlaySurfaceInput(
+        'pointer',
+        `pointerdown(${e.pointerType})`,
+        e.clientX,
+        e.clientY,
+        eventTarget
+      );
     };
 
     const onClick = (e: MouseEvent) => {
       const engine = engineRef.current;
-      if (isButtonTarget(e.target)) {
-        engine?.recordDebugInputTrace({
-          eventType: 'click(button)',
-          handlerStatus: 'NO HANDLER',
-          dedupStatus: 'DELEGATED_TO_BUTTON',
-          clientX: e.clientX,
-          clientY: e.clientY,
-          result: 'BUTTON_CLICK',
-        });
-        return;
-      }
+      const eventTarget = describeTarget(e.target);
       const now = performance.now();
       if (now - lastTouchTimeRef.current < 450) {
         engine?.recordDebugInputTrace({
           eventType: 'click',
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'DEDUPED_AFTER_TOUCH',
           clientX: e.clientX,
@@ -324,6 +360,7 @@ export default function App() {
       if (now - lastPointerTimeRef.current < 450) {
         engine?.recordDebugInputTrace({
           eventType: 'click',
+          eventTarget,
           handlerStatus: 'NO HANDLER',
           dedupStatus: 'DEDUPED_AFTER_POINTER',
           clientX: e.clientX,
@@ -332,7 +369,7 @@ export default function App() {
         });
         return;
       }
-      dispatchPlaySurfaceInput('click', 'click', e.clientX, e.clientY);
+      dispatchPlaySurfaceInput('click', 'click', e.clientX, e.clientY, eventTarget);
     };
 
     surface.addEventListener('touchstart', onTouchStart, { passive: false });
@@ -358,7 +395,13 @@ export default function App() {
           return;
         }
         e.preventDefault();
-        dispatchPlaySurfaceInput('keyboard', `keydown(${e.code})`);
+        dispatchPlaySurfaceInput(
+          'keyboard',
+          `keydown(${e.code})`,
+          undefined,
+          undefined,
+          `KEY(${e.code})`
+        );
         return;
       }
 
@@ -383,13 +426,17 @@ export default function App() {
 
   return (
     <main
-      ref={surfaceRef}
       data-game-state={hud.state}
       data-score={hud.score}
-      className="relative w-full h-[100dvh] overflow-hidden bg-[#07111e] text-[#eef4fb] touch-none"
+      className="pointer-events-none relative w-full h-[100dvh] overflow-hidden bg-[#07111e] text-[#eef4fb] touch-none"
     >
-      {/* Isolated 60fps Canvas Layer */}
-      <div className="absolute inset-0">
+      {/* Dedicated Full-Surface Play Layer (direct pointerdown / touchstart target) */}
+      <div
+        ref={surfaceRef}
+        id="play-surface"
+        data-play-surface="true"
+        className="pointer-events-auto absolute inset-0 z-0 touch-none"
+      >
         <canvas ref={canvasRef} className="block w-full h-full touch-none" />
       </div>
 
@@ -437,8 +484,8 @@ export default function App() {
           )}
         </div>
 
-        {/* Right Controls: >=44px Touch Targets */}
-        <div className="pointer-events-auto flex items-center gap-2">
+        {/* Right Controls: >=44px Touch Targets (only buttons accept pointer events) */}
+        <div className="pointer-events-none flex items-center gap-2">
           {(hud.state === 'PLAYING' || hud.state === 'PAUSED') && (
             <button
               type="button"
@@ -446,7 +493,7 @@ export default function App() {
               onClick={handleTogglePause}
               aria-label={hud.state === 'PAUSED' ? 'Resume game' : 'Pause game'}
               title={hud.state === 'PAUSED' ? 'Resume (Esc)' : 'Pause (Esc)'}
-              className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-400/20 bg-[#0b192c]/85 text-slate-200 transition-colors hover:border-[#5eead4]/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer"
+              className="pointer-events-auto flex h-11 w-11 items-center justify-center rounded-lg border border-slate-400/20 bg-[#0b192c]/85 text-slate-200 transition-colors hover:border-[#5eead4]/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer"
             >
               <PauseIcon />
             </button>
@@ -458,7 +505,7 @@ export default function App() {
             aria-label={muted ? 'Unmute sound' : 'Mute sound'}
             aria-pressed={muted}
             title={muted ? 'Unmute (M)' : 'Mute (M)'}
-            className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-400/20 bg-[#0b192c]/85 text-slate-200 transition-colors hover:border-[#5eead4]/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer"
+            className="pointer-events-auto flex h-11 w-11 items-center justify-center rounded-lg border border-slate-400/20 bg-[#0b192c]/85 text-slate-200 transition-colors hover:border-[#5eead4]/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer"
           >
             <SoundIcon muted={muted} />
           </button>
@@ -495,16 +542,16 @@ export default function App() {
             </p>
           </div>
 
-          {/* Lower calm lake CTA + flat control hint */}
-          <div className="pointer-events-auto flex flex-col items-center gap-4 mb-2 sm:mb-4">
+          {/* Lower calm lake CTA + flat control hint (only CTA button is interactive) */}
+          <div className="pointer-events-none flex flex-col items-center gap-4 mb-2 sm:mb-4">
             <button
               type="button"
               onClick={(e) => handleStartButtonClick('Tap to Skip', e)}
-              className="min-h-[48px] min-w-[180px] rounded-xl bg-[#5eead4] px-8 py-3 font-display text-base font-semibold tracking-wide text-[#05121d] shadow-[0_8px_28px_rgba(94,234,212,0.28)] transition-transform duration-150 hover:bg-[#7af0de] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap shrink-0 motion-safe-only"
+              className="pointer-events-auto min-h-[48px] min-w-[180px] rounded-xl bg-[#5eead4] px-8 py-3 font-display text-base font-semibold tracking-wide text-[#05121d] shadow-[0_8px_28px_rgba(94,234,212,0.28)] transition-transform duration-150 hover:bg-[#7af0de] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap shrink-0 motion-safe-only"
             >
               Tap to Skip
             </button>
-            <p className="text-xs sm:text-sm text-slate-300/90 tracking-wide text-center">
+            <p className="pointer-events-none text-xs sm:text-sm text-slate-300/90 tracking-wide text-center">
               Tap when the outer ring meets the ripple · Space to skip · M to mute
             </p>
           </div>
@@ -517,7 +564,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="paused-title"
-          className="absolute inset-0 z-30 flex items-center justify-center bg-[#040a14]/70 px-5"
+          className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-[#040a14]/70 px-5"
         >
           <div className="w-full max-w-xs rounded-2xl border border-slate-400/20 bg-[#0b192c] p-6 text-center shadow-2xl">
             <h2 id="paused-title" className="font-display text-2xl font-semibold text-white">
@@ -555,7 +602,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="gameover-title"
-          className="absolute inset-0 z-30 flex items-center justify-center bg-[#040a14]/65 px-5"
+          className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-[#040a14]/65 px-5"
         >
           <div className="w-full max-w-xs sm:max-w-sm rounded-2xl border border-slate-400/20 bg-[#0b192c] p-6 sm:p-7 text-center shadow-2xl">
             <p className="text-xs font-medium tracking-wide text-[#fda4af]">

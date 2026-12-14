@@ -453,6 +453,7 @@ export class SkiplineEngine {
 
   public recordDebugInputTrace(params: {
     eventType: string;
+    eventTarget?: string;
     handlerStatus: 'HANDLER FIRED' | 'NO HANDLER';
     dedupStatus: string;
     clientX?: number;
@@ -492,6 +493,7 @@ export class SkiplineEngine {
       frameCount: this.frameCount,
       clockMs: Number(timing.clockMs.toFixed(2)),
       eventType: params.eventType,
+      eventTarget: params.eventTarget,
       handlerStatus: params.handlerStatus,
       dedupStatus: params.dedupStatus,
       clientPoint,
@@ -646,6 +648,7 @@ export class SkiplineEngine {
       this.startRun();
       this.recordDebugInputTrace({
         eventType: eventLabel,
+        eventTarget: payload.eventTarget,
         handlerStatus: 'HANDLER FIRED',
         dedupStatus: 'ACCEPTED',
         clientX: payload.clientX,
@@ -663,6 +666,7 @@ export class SkiplineEngine {
       this.togglePause();
       this.recordDebugInputTrace({
         eventType: eventLabel,
+        eventTarget: payload.eventTarget,
         handlerStatus: 'HANDLER FIRED',
         dedupStatus: 'ACCEPTED',
         clientX: payload.clientX,
@@ -679,6 +683,7 @@ export class SkiplineEngine {
     if (this.state !== 'PLAYING' || this.sinking) {
       this.recordDebugInputTrace({
         eventType: eventLabel,
+        eventTarget: payload.eventTarget,
         handlerStatus: 'NO HANDLER',
         dedupStatus: this.sinking ? 'IGNORED_SINKING' : 'IGNORED_STATE',
         clientX: payload.clientX,
@@ -714,6 +719,7 @@ export class SkiplineEngine {
     if (timing.arcElapsedMs < 110) {
       this.recordDebugInputTrace({
         eventType: eventLabel,
+        eventTarget: payload.eventTarget,
         handlerStatus: 'HANDLER FIRED',
         dedupStatus: 'ACCEPTED_LAUNCH_DEBOUNCE',
         clientX: payload.clientX,
@@ -742,6 +748,7 @@ export class SkiplineEngine {
 
     this.recordDebugInputTrace({
       eventType: eventLabel,
+      eventTarget: payload.eventTarget,
       handlerStatus: 'HANDLER FIRED',
       dedupStatus: 'ACCEPTED',
       clientX: payload.clientX,
