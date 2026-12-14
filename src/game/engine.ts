@@ -58,6 +58,19 @@ interface Star {
   speed: number;
 }
 
+interface TimingSnapshot {
+  progress: number;
+  deltaSec: number;
+  targetRadius: number;
+  ringScale: number;
+  ringRadius: number;
+  hitMaxScale: number;
+  hitMinScale: number;
+  inHitWindow: boolean;
+  inPerfectBand: boolean;
+  isExpired: boolean;
+}
+
 export class SkiplineEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -251,16 +264,32 @@ export class SkiplineEngine {
 
   public resize(): void {
     const parent = this.canvas.parentElement;
-    const w = parent ? parent.clientWidth : window.innerWidth;
-    const h = parent ? parent.clientHeight : window.innerHeight;
-    this.width = Math.max(320, w);
-    this.height = Math.max(420, h);
+    const rect = parent ? parent.getBoundingClientRect() : this.canvas.getBoundingClientRect();
+    const w = rect.width || window.innerWidth;
+    const h = rect.height || window.innerHeight;
+    this.width = Math.max(1, Math.round(w));
+    this.height = Math.max(1, Math.round(h));
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     this.canvas.width = Math.floor(this.width * this.dpr);
     this.canvas.height = Math.floor(this.height * this.dpr);
     this.canvas.style.width = `${this.width}px`;
     this.canvas.style.height = `${this.height}px`;
+
+    if (this.state === 'PLAYING') {
+      this.targetCameraX = (this.launchX + this.targetX) * 0.5 - this.width * 0.5;
+      this.cameraX = this.targetCameraX;
+    }
+  }
+
+  public clientToCanvasPoint(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const cssW = Math.max(1, rect.width);
+    const cssH = Math.max(1, rect.height);
+    return {
+      x: ((clientX - rect.left) / cssW) * this.width,
+      y: ((clientY - rect.top) / cssH) * this.height,
+    };
   }
 
   private getWaterLineY(): number {
@@ -273,29 +302,62 @@ export class SkiplineEngine {
   }
 
   private getTargetRadius(): number {
-    return Math.min(Math.max(this.width * 0.042, 23), 30);
+    return Math.min(Math.max(this.width * 0.042, 24), 32);
   }
 
-  private getTimingWindows(skipIndex: number): { good: number; perfect: number } {
-    // Slightly gentler on the first 2 skips of a first-time tutorial
+  private getTimingWindows(skipIndex: number): { early: number; late: number; perfect: number } {
+    // Forgiving opening skips so first-time players feel the rhythm naturally
     if (!this.tutorialDone && skipIndex < 2) {
-      return { good: 0.21, perfect: 0.072 };
+      return { early: 0.28, late: 0.38, perfect: 0.095 };
     }
-    const good = Math.max(0.095, 0.165 - skipIndex * 0.0018);
-    const perfect = Math.max(0.038, 0.060 - skipIndex * 0.00055);
-    return { good, perfect };
+    const early = Math.max(0.14, 0.24 - skipIndex * 0.0022);
+    const late = Math.max(0.16, 0.28 - skipIndex * 0.0026);
+    const perfect = Math.max(0.045, 0.075 - skipIndex * 0.0007);
+    return { early, late, perfect };
+  }
+
+  private getTimingSnapshot(): TimingSnapshot {
+    const startScale = 3.2;
+    const scaleSlope = startScale - 1.0; // 2.2
+    const duration = Math.max(0.01, this.arcDuration);
+    const progress = this.arcElapsed / duration;
+    const deltaSec = this.arcElapsed - duration;
+    const targetRadius = this.getTargetRadius();
+    const windows = this.getTimingWindows(this.score);
+
+    const ringScale = startScale - progress * scaleSlope;
+    const ringRadius = Math.max(4, targetRadius * ringScale);
+    const hitMaxScale = 1.0 + (windows.early / duration) * scaleSlope;
+    const hitMinScale = 1.0 - (windows.late / duration) * scaleSlope;
+
+    const inHitWindow = ringScale <= hitMaxScale && ringScale >= hitMinScale;
+    const inPerfectBand = inHitWindow && Math.abs(deltaSec) <= windows.perfect;
+    const isExpired = ringScale < hitMinScale;
+
+    return {
+      progress,
+      deltaSec,
+      targetRadius,
+      ringScale,
+      ringRadius,
+      hitMaxScale,
+      hitMinScale,
+      inHitWindow,
+      inPerfectBand,
+      isExpired,
+    };
   }
 
   private computeArcDuration(skipIndex: number): number {
     if (!this.tutorialDone && skipIndex === 0) {
-      return 1.24;
+      return 1.32;
     }
     // Smooth asymptotic speed ramp
-    const base = 0.54 + 0.54 * Math.exp(-skipIndex * 0.044);
+    const base = 0.60 + 0.52 * Math.exp(-skipIndex * 0.042);
     // Subtle rhythmic cadence variations after skip 4 so consecutive skips feel alive
     if (skipIndex >= 4) {
       const pattern = skipIndex % 5;
-      if (pattern === 2) return base * 0.90;
+      if (pattern === 2) return base * 0.91;
       if (pattern === 4) return base * 1.07;
     }
     return base;
@@ -303,7 +365,7 @@ export class SkiplineEngine {
 
   private computeArcHeight(skipIndex: number, duration: number): number {
     const baseH = Math.min(Math.max(this.height * 0.17, 76), 138);
-    const ratio = duration / 1.05;
+    const ratio = duration / 1.08;
     const bounceScale = Math.max(0.68, Math.min(1.16, ratio));
     return baseH * bounceScale * (skipIndex === 0 ? 1.05 : 1);
   }
@@ -392,7 +454,7 @@ export class SkiplineEngine {
     this.emitHud();
   }
 
-  public handlePrimaryAction(): void {
+  public handlePrimaryAction(clientX?: number, clientY?: number): void {
     this.audio.unlock();
 
     if (this.state === 'TITLE_MENU' || this.state === 'GAME_OVER') {
@@ -409,21 +471,24 @@ export class SkiplineEngine {
       return;
     }
 
-    // Prevent accidental double-tap within 120ms of launching a skip
-    if (this.arcElapsed < 0.12) {
+    // Prevent accidental double-tap within 100ms of launching a skip
+    if (this.arcElapsed < 0.10) {
       return;
     }
 
-    const delta = this.arcElapsed - this.arcDuration;
-    const absDelta = Math.abs(delta);
-    const windows = this.getTimingWindows(this.score);
+    // Map screen tap coordinates into logical canvas space when provided
+    if (typeof clientX === 'number' && typeof clientY === 'number') {
+      this.clientToCanvasPoint(clientX, clientY);
+    }
 
-    if (absDelta <= windows.good) {
-      const isPerfect = absDelta <= windows.perfect;
-      this.executeSkip(isPerfect);
-    } else {
-      // Tapped too early while stone is still high in the air
+    const timing = this.getTimingSnapshot();
+
+    if (timing.inHitWindow) {
+      this.executeSkip(timing.inPerfectBand);
+    } else if (timing.ringScale > timing.hitMaxScale) {
       this.triggerSink('Too early');
+    } else {
+      this.triggerSink('Too late');
     }
   }
 
@@ -696,15 +761,15 @@ export class SkiplineEngine {
 
   private updateActiveArc(dt: number): void {
     this.arcElapsed += dt;
-    const windows = this.getTimingWindows(this.score);
+    const timing = this.getTimingSnapshot();
 
-    // Check late miss window expiration
-    if (this.arcElapsed > this.arcDuration + windows.good) {
+    // Check late miss window expiration using the same shared ring/timing state
+    if (timing.isExpired) {
       this.triggerSink('Too late');
       return;
     }
 
-    const rawT = this.arcElapsed / this.arcDuration;
+    const rawT = timing.progress;
     const t = Math.min(rawT, 1.0);
 
     // Parabolic flight from launch to target
@@ -713,11 +778,11 @@ export class SkiplineEngine {
     const parabola = 4 * this.arcHeight * t * (1 - t);
     this.stoneY = baseLinearY - parabola;
 
-    // If inside late grace window (> 1.0), stone skims slightly into the surface
+    // If inside late grace window (> 1.0), stone skims gently along the ripple surface
     if (rawT > 1.0) {
       const overshoot = rawT - 1.0;
-      this.stoneX += overshoot * 65;
-      this.stoneY = this.targetY + overshoot * 28;
+      this.stoneX += overshoot * 52;
+      this.stoneY = this.targetY + overshoot * 14;
     }
 
     if (!this.reducedMotion) {
@@ -732,7 +797,7 @@ export class SkiplineEngine {
 
     // Notify React HUD when entering/leaving tutorial sweet spot
     if (!this.tutorialDone && this.score < 2) {
-      const inSweetSpot = Math.abs(this.arcElapsed - this.arcDuration) <= windows.good;
+      const inSweetSpot = timing.inHitWindow;
       if (inSweetSpot !== this.lastTutorialSweetSpot) {
         this.lastTutorialSweetSpot = inSweetSpot;
         this.emitHud();
@@ -1050,11 +1115,8 @@ export class SkiplineEngine {
   }
 
   private renderTargetAndTimingRing(ctx: CanvasRenderingContext2D): void {
-    const targetRadius = this.getTargetRadius();
-    const progress = this.arcElapsed / this.arcDuration;
-    const windows = this.getTimingWindows(this.score);
-    const inSweetSpot = Math.abs(this.arcElapsed - this.arcDuration) <= windows.good;
-    const inPerfectSpot = Math.abs(this.arcElapsed - this.arcDuration) <= windows.perfect;
+    const timing = this.getTimingSnapshot();
+    const { targetRadius, ringRadius, progress, inHitWindow, inPerfectBand } = timing;
 
     // Glowing target pool on water
     const glowGrad = ctx.createRadialGradient(
@@ -1065,7 +1127,14 @@ export class SkiplineEngine {
       this.targetY,
       targetRadius * 1.9
     );
-    glowGrad.addColorStop(0, inSweetSpot ? 'rgba(252, 211, 77, 0.34)' : 'rgba(94, 234, 212, 0.28)');
+    glowGrad.addColorStop(
+      0,
+      inPerfectBand
+        ? 'rgba(252, 211, 77, 0.36)'
+        : inHitWindow
+          ? 'rgba(94, 234, 212, 0.36)'
+          : 'rgba(94, 234, 212, 0.24)'
+    );
     glowGrad.addColorStop(0.55, 'rgba(94, 234, 212, 0.08)');
     glowGrad.addColorStop(1, 'rgba(94, 234, 212, 0)');
     ctx.fillStyle = glowGrad;
@@ -1074,35 +1143,32 @@ export class SkiplineEngine {
     ctx.fill();
 
     // Inner stationary target ripple ring
-    ctx.strokeStyle = inPerfectSpot
+    ctx.strokeStyle = inPerfectBand
       ? '#fcd34d'
-      : inSweetSpot
+      : inHitWindow
         ? '#5eead4'
         : 'rgba(165, 243, 252, 0.78)';
-    ctx.lineWidth = inSweetSpot ? 2.8 : 2.0;
+    ctx.lineWidth = inHitWindow ? 2.8 : 2.0;
     ctx.beginPath();
     ctx.ellipse(this.targetX, this.targetY, targetRadius, targetRadius * 0.45, 0, 0, Math.PI * 2);
     ctx.stroke();
 
     // Center water bead
-    ctx.fillStyle = inPerfectSpot ? '#fde68a' : '#5eead4';
+    ctx.fillStyle = inPerfectBand ? '#fde68a' : '#5eead4';
     ctx.beginPath();
     ctx.ellipse(this.targetX, this.targetY, 4.5, 2.2, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Shrinking timing ring: starts at 3.3x targetRadius at t=0 and converges onto targetRadius at t=1.0
-    const ringScale = Math.max(0.62, 3.3 - progress * 2.3);
-    const ringRadius = targetRadius * ringScale;
+    // Shrinking timing ring driven directly by shared TimingSnapshot
     const ringAlpha = Math.min(1, 0.35 + progress * 0.7);
-
     ctx.save();
     ctx.globalAlpha = ringAlpha;
-    ctx.strokeStyle = inPerfectSpot
+    ctx.strokeStyle = inPerfectBand
       ? '#fcd34d'
-      : inSweetSpot
+      : inHitWindow
         ? '#5eead4'
-        : 'rgba(224, 242, 254, 0.82)';
-    ctx.lineWidth = inSweetSpot ? 2.6 : 1.75;
+        : 'rgba(224, 242, 254, 0.85)';
+    ctx.lineWidth = inHitWindow ? 2.8 : 1.85;
     ctx.beginPath();
     ctx.ellipse(this.targetX, this.targetY, ringRadius, ringRadius * 0.45, 0, 0, Math.PI * 2);
     ctx.stroke();
@@ -1160,10 +1226,8 @@ export class SkiplineEngine {
   }
 
   private emitHud(): void {
-    const windows = this.getTimingWindows(this.score);
     const showTutorialHint = this.state === 'PLAYING' && !this.sinking && !this.tutorialDone && this.score < 2;
-    const tutorialSweetSpot =
-      showTutorialHint && Math.abs(this.arcElapsed - this.arcDuration) <= windows.good;
+    const tutorialSweetSpot = showTutorialHint && this.getTimingSnapshot().inHitWindow;
 
     this.onHudChange({
       state: this.state,

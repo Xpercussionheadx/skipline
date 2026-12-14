@@ -70,6 +70,7 @@ export default function App() {
   const engineRef = useRef<SkiplineEngine | null>(null);
   const audioRef = useRef<SkipAudioEngine | null>(null);
   const gameOverTimeRef = useRef<number>(0);
+  const lastPointerActionRef = useRef<number>(0);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [muted, setMuted] = useState<boolean>(() => {
@@ -96,6 +97,15 @@ export default function App() {
 
     const handleResize = () => engine.resize();
     window.addEventListener('resize', handleResize);
+    window.visualViewport?.addEventListener('resize', handleResize);
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' && canvas.parentElement
+        ? new ResizeObserver(() => engine.resize())
+        : null;
+    if (resizeObserver && canvas.parentElement) {
+      resizeObserver.observe(canvas.parentElement);
+    }
 
     const mediaQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     const handleMotionChange = (e: MediaQueryListEvent) => {
@@ -105,29 +115,36 @@ export default function App() {
 
     return () => {
       window.removeEventListener('resize', handleResize);
+      window.visualViewport?.removeEventListener('resize', handleResize);
+      resizeObserver?.disconnect();
       mediaQuery?.removeEventListener?.('change', handleMotionChange);
       engine.destroy();
       engineRef.current = null;
     };
   }, []);
 
-  const handleToggleMute = useCallback(() => {
+  const handleToggleMute = useCallback((e?: React.MouseEvent<HTMLButtonElement>) => {
+    e?.currentTarget.blur();
     const audio = audioRef.current;
     if (!audio) return;
     const nextMuted = audio.toggleMute();
     setMuted(nextMuted);
   }, []);
 
-  const handleTogglePause = useCallback(() => {
+  const handleTogglePause = useCallback((e?: React.MouseEvent<HTMLButtonElement>) => {
+    e?.currentTarget.blur();
     engineRef.current?.togglePause();
   }, []);
 
-  const triggerSkipOrStart = useCallback(() => {
-    if (hud.state === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
-      return;
-    }
-    engineRef.current?.handlePrimaryAction();
-  }, [hud.state]);
+  const triggerSkipOrStart = useCallback(
+    (clientX?: number, clientY?: number) => {
+      if (hud.state === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
+        return;
+      }
+      engineRef.current?.handlePrimaryAction(clientX, clientY);
+    },
+    [hud.state]
+  );
 
   // Keyboard support: Space/Enter to start/skip/restart, M to mute, Esc/P to pause
   useEffect(() => {
@@ -135,7 +152,6 @@ export default function App() {
       if (e.repeat) return;
 
       if (e.code === 'Space' || e.code === 'Enter') {
-        // Allow Enter/Space on explicit secondary buttons (Mute, Pause, Title) to work naturally
         const activeTag = document.activeElement?.tagName;
         const activeRole = document.activeElement?.getAttribute('data-action');
         if (activeTag === 'BUTTON' && activeRole === 'secondary') {
@@ -165,24 +181,37 @@ export default function App() {
   }, [hud.state, triggerSkipOrStart, handleToggleMute, handleTogglePause]);
 
   // Full-viewport playfield pointer handler (zero 300ms mobile click delay)
-  const handlePlayfieldPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handlePlayfieldPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('button')) return;
 
     if (hud.state === 'TITLE_MENU' || hud.state === 'PLAYING') {
-      triggerSkipOrStart();
+      lastPointerActionRef.current = performance.now();
+      triggerSkipOrStart(e.clientX, e.clientY);
+    }
+  };
+
+  // Fallback for synthetic click events that don't dispatch pointerdown
+  const handlePlayfieldClick = (e: React.MouseEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    if (performance.now() - lastPointerActionRef.current < 350) return;
+
+    if (hud.state === 'TITLE_MENU' || hud.state === 'PLAYING') {
+      triggerSkipOrStart(e.clientX, e.clientY);
     }
   };
 
   return (
     <main
-      className="relative w-full h-[100dvh] overflow-hidden bg-[#07111e] text-[#eef4fb]"
+      className="relative w-full h-[100dvh] overflow-hidden bg-[#07111e] text-[#eef4fb] touch-none"
       onPointerDown={handlePlayfieldPointerDown}
+      onClick={handlePlayfieldClick}
     >
       {/* Isolated 60fps Canvas Layer */}
       <div className="absolute inset-0">
-        <canvas ref={canvasRef} className="block w-full h-full" />
+        <canvas ref={canvasRef} className="block w-full h-full touch-none" />
       </div>
 
       {/* Unobtrusive Top HUD Perimeter (pointer-events-none wrapper) */}
@@ -294,8 +323,8 @@ export default function App() {
             >
               Tap to Skip
             </button>
-            <p className="text-xs sm:text-sm text-slate-400 tracking-wide text-center">
-              Tap or Space to skip · M to mute
+            <p className="text-xs sm:text-sm text-slate-300/90 tracking-wide text-center">
+              Tap when the outer ring meets the ripple · Space to skip · M to mute
             </p>
           </div>
         </section>
