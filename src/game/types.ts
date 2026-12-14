@@ -59,6 +59,8 @@ export interface DebugFrameTelemetry {
   score: number;
   arcElapsedMs: number;
   arcDurationMs: number;
+  chosenIntervalMs: number;
+  intervalHistoryMs: number[];
   ringCenterScreen: DebugPoint;
   ringRadius: number;
   ringScale: number;
@@ -94,4 +96,6 @@ export interface DebugInputTelemetry {
   stateAfter: GameState;
   scoreBefore: number;
   scoreAfter: number;
+  chosenIntervalMs?: number;
+  intervalHistoryMs?: number[];
 }

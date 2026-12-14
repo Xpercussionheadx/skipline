@@ -50,6 +50,12 @@ export function DebugPanel({ frame, events }: DebugPanelProps) {
             hitRange: s[{frame.hitRangeScale[0]}..{frame.hitRangeScale[1]}] r[{frame.hitRangeRadiusPx[0]}..
             {frame.hitRangeRadiusPx[1]}px] {frame.inHitWindow ? 'IN_WINDOW' : 'OUT'}
           </div>
+          <div className="col-span-2 text-emerald-300/95 truncate">
+            intervals(ms):{' '}
+            {frame.intervalHistoryMs.length > 0
+              ? frame.intervalHistoryMs.join(' → ')
+              : `${frame.chosenIntervalMs}`}
+          </div>
         </div>
       )}
 

@@ -121,6 +121,8 @@ export class SkiplineEngine {
   private arcHeight = 110;
   private arcStartClockMs = 0;
   private arcDurationMs = 1400;
+  private lastChosenIntervalMs: number | null = null;
+  private intervalHistoryMs: number[] = [];
   private currentTiming: TimingSnapshot | null = null;
 
   // Stone state
@@ -337,17 +339,55 @@ export class SkiplineEngine {
     return { earlyMs, lateMs, perfectMs };
   }
 
-  private computeArcDurationMs(skipIndex: number): number {
+  private getIntervalBoundsMs(skipIndex: number): { minMs: number; maxMs: number } {
     if (skipIndex === 0) {
-      return 1400;
+      return { minMs: 1100, maxMs: 1720 };
     }
-    const baseSec = 0.62 + 0.56 * Math.exp(-skipIndex * 0.042);
-    if (skipIndex >= 4) {
-      const pattern = skipIndex % 5;
-      if (pattern === 2) return Math.round(baseSec * 0.91 * 1000);
-      if (pattern === 4) return Math.round(baseSec * 1.07 * 1000);
+    const chainFactor = 1 - Math.exp(-skipIndex * 0.045);
+    const minMs = Math.round(980 - 90 * chainFactor);
+    const maxMs = Math.round(1800 - 360 * chainFactor);
+    return { minMs, maxMs };
+  }
+
+  /**
+   * Samples an irregular randomized ripple interval before each new arc starts,
+   * bounded within a fair range (roughly 900-1800ms, gently tightening with chain).
+   */
+  private sampleArcIntervalMs(skipIndex: number): number {
+    const { minMs, maxMs } = this.getIntervalBoundsMs(skipIndex);
+    const span = Math.max(1, maxMs - minMs);
+    let chosen = minMs + Math.round(Math.random() * span);
+
+    if (this.lastChosenIntervalMs !== null && span >= 280) {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (Math.abs(chosen - this.lastChosenIntervalMs) >= 140) break;
+        chosen = minMs + Math.round(Math.random() * span);
+      }
+      if (Math.abs(chosen - this.lastChosenIntervalMs) < 140) {
+        const mid = (minMs + maxMs) * 0.5;
+        chosen =
+          this.lastChosenIntervalMs < mid
+            ? Math.round(mid + 120 + Math.random() * Math.max(0, maxMs - mid - 120))
+            : Math.round(minMs + Math.random() * Math.max(0, mid - 120 - minMs));
+      }
     }
-    return Math.round(baseSec * 1000);
+
+    this.lastChosenIntervalMs = chosen;
+    this.intervalHistoryMs.push(chosen);
+    if (this.intervalHistoryMs.length > 10) {
+      this.intervalHistoryMs.shift();
+    }
+
+    if (this.debugEnabled) {
+      console.log('[SKIPLINE:DEBUG] arc_interval', {
+        skipIndex,
+        chosenIntervalMs: chosen,
+        boundsMs: [minMs, maxMs],
+        intervalHistoryMs: [...this.intervalHistoryMs],
+      });
+    }
+
+    return chosen;
   }
 
   private computeArcHeight(skipIndex: number, durationMs: number): number {
@@ -429,6 +469,8 @@ export class SkiplineEngine {
       score: this.score,
       arcElapsedMs: Number(timing.arcElapsedMs.toFixed(2)),
       arcDurationMs: Number(timing.arcDurationMs.toFixed(2)),
+      chosenIntervalMs: Math.round(this.arcDurationMs),
+      intervalHistoryMs: [...this.intervalHistoryMs],
       ringCenterScreen: {
         x: Number(rippleScreenX.toFixed(1)),
         y: Number(rippleScreenY.toFixed(1)),
@@ -511,6 +553,8 @@ export class SkiplineEngine {
       stateAfter: params.stateAfter ?? this.state,
       scoreBefore: params.scoreBefore ?? this.score,
       scoreAfter: params.scoreAfter ?? this.score,
+      chosenIntervalMs: Math.round(this.arcDurationMs),
+      intervalHistoryMs: [...this.intervalHistoryMs],
     };
 
     console.log('[SKIPLINE:DEBUG]', trace);
@@ -600,8 +644,10 @@ export class SkiplineEngine {
     this.targetX = this.launchX + hopSpan;
     this.targetY = waterY + 34;
 
+    this.intervalHistoryMs = [];
+    this.lastChosenIntervalMs = null;
     this.arcStartClockMs = this.clockMs;
-    this.arcDurationMs = this.computeArcDurationMs(0);
+    this.arcDurationMs = this.sampleArcIntervalMs(0);
     this.arcHeight = this.computeArcHeight(0, this.arcDurationMs);
     this.currentTiming = this.computeTimingAt(this.clockMs);
 
@@ -629,6 +675,8 @@ export class SkiplineEngine {
     this.sinking = false;
     this.missedRingRadius = null;
     this.currentTiming = null;
+    this.intervalHistoryMs = [];
+    this.lastChosenIntervalMs = null;
     this.trail = [];
     this.clearEffects();
     this.resetDemoArc();
@@ -823,9 +871,9 @@ export class SkiplineEngine {
 
     this.targetCameraX = (this.launchX + this.targetX) * 0.5 - this.width * 0.5;
 
-    // Anchor next arc cleanly to the evaluation timestamp so clock stays seamless
+    // Anchor next arc cleanly to the evaluation timestamp and sample its irregular interval before launch
     this.arcStartClockMs = Math.max(this.clockMs, timing.clockMs);
-    this.arcDurationMs = this.computeArcDurationMs(this.score);
+    this.arcDurationMs = this.sampleArcIntervalMs(this.score);
     this.arcHeight = this.computeArcHeight(this.score, this.arcDurationMs);
     this.currentTiming = this.computeTimingAt(this.clockMs);
     this.lastTutorialSweetSpot = false;
