@@ -1,8 +1,18 @@
 import { SkipAudioEngine } from './audio';
-import { GameState, HudSnapshot, MissReason, SkipQuality } from './types';
+import {
+  GameState,
+  HudSnapshot,
+  InputEventPayload,
+  MissReason,
+  SkipQuality,
+  TimingSnapshot,
+} from './types';
 
 const BEST_SCORE_KEY = 'skipline_best_score';
 const TUTORIAL_DONE_KEY = 'skipline_tutorial_done';
+
+const RING_START_SCALE = 3.2;
+const RING_SCALE_SLOPE = RING_START_SCALE - 1.0; // 2.2
 
 interface Ripple {
   active: boolean;
@@ -35,7 +45,6 @@ interface FloatingLabel {
   x: number;
   y: number;
   text: string;
-  subtext: string;
   alpha: number;
   vy: number;
   life: number;
@@ -58,19 +67,6 @@ interface Star {
   speed: number;
 }
 
-interface TimingSnapshot {
-  progress: number;
-  deltaSec: number;
-  targetRadius: number;
-  ringScale: number;
-  ringRadius: number;
-  hitMaxScale: number;
-  hitMinScale: number;
-  inHitWindow: boolean;
-  inPerfectBand: boolean;
-  isExpired: boolean;
-}
-
 export class SkiplineEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -80,13 +76,16 @@ export class SkiplineEngine {
   private width = 800;
   private height = 600;
   private dpr = 1;
-  private rafId: number | null = null;
-  private lastTimestamp = 0;
 
+  // Authoritative single-rAF game clock
+  private rafId: number | null = null;
+  private lastRafNowMs = 0;
+  private clockMs = 0;
+  private ambientTime = 0;
+
+  // Single-path state & stats
   private state: GameState = 'TITLE_MENU';
   private reducedMotion = false;
-
-  // Persistent stats
   private score = 0;
   private bestScore = 0;
   private isNewBest = false;
@@ -94,24 +93,27 @@ export class SkiplineEngine {
   private streakPerfect = 0;
   private lastQuality: SkipQuality | null = null;
   private missReason: MissReason = '';
+  private missDetail = '';
   private tutorialDone = false;
 
-  // Camera & world
+  // Camera & visual juice
   private cameraX = 0;
   private targetCameraX = 0;
-  private ambientTime = 0;
-  private hitstopTimer = 0;
+  private visualHitstopTimer = 0;
   private shakeTimer = 0;
   private shakeMagnitude = 0;
 
-  // Stone & current arc
+  // Authoritative arc state
   private launchX = 0;
   private launchY = 0;
   private targetX = 0;
   private targetY = 0;
   private arcHeight = 110;
-  private arcDuration = 1.05;
-  private arcElapsed = 0;
+  private arcStartClockMs = 0;
+  private arcDurationMs = 1400;
+  private currentTiming: TimingSnapshot | null = null;
+
+  // Stone state
   private stoneX = 0;
   private stoneY = 0;
   private stoneRotation = 0;
@@ -119,19 +121,19 @@ export class SkiplineEngine {
   private stoneScaleY = 1;
   private stoneSquashTimer = 0;
 
-  // Sinking phase before GAME_OVER modal appears
+  // Sinking transition before GAME_OVER
   private sinking = false;
   private sinkTimer = 0;
-  private sinkDuration = 0.56;
+  private sinkDuration = 0.62;
   private sinkVy = 0;
-  private sinkStartY = 0;
+  private missedRingRadius: number | null = null;
 
   // Ambient title-screen demo stone
   private demoLaunchX = 0;
   private demoTargetX = 240;
   private demoY = 0;
-  private demoElapsed = 0;
-  private demoDuration = 1.15;
+  private demoStartClockMs = 0;
+  private demoDurationMs = 1150;
 
   // Pooled visual effects
   private ripples: Ripple[] = [];
@@ -180,7 +182,7 @@ export class SkiplineEngine {
     try {
       localStorage.setItem(BEST_SCORE_KEY, String(value));
     } catch {
-      // Ignore storage failures
+      // Ignore storage errors
     }
   }
 
@@ -189,12 +191,12 @@ export class SkiplineEngine {
     try {
       localStorage.setItem(TUTORIAL_DONE_KEY, 'true');
     } catch {
-      // Ignore storage failures
+      // Ignore storage errors
     }
   }
 
   private initPools(): void {
-    for (let i = 0; i < 42; i++) {
+    for (let i = 0; i < 48; i++) {
       this.ripples.push({
         active: false,
         x: 0,
@@ -228,11 +230,10 @@ export class SkiplineEngine {
         x: 0,
         y: 0,
         text: '',
-        subtext: '',
         alpha: 0,
         vy: -30,
         life: 0,
-        maxLife: 0.8,
+        maxLife: 0.85,
         color: '#fcd34d',
       });
     }
@@ -241,10 +242,12 @@ export class SkiplineEngine {
   private initStars(): void {
     this.stars = [];
     for (let i = 0; i < 56; i++) {
+      const rawX = (Math.sin(i * 127.1) * 43758.5453) % 1;
+      const rawY = (Math.sin(i * 311.7) * 29431.173) % 1;
       this.stars.push({
-        xRatio: (Math.sin(i * 127.1) * 43758.5453) % 1 < 0 ? Math.abs((Math.sin(i * 127.1) * 43758.5453) % 1) : ((Math.sin(i * 127.1) * 43758.5453) % 1),
-        yRatio: Math.abs((Math.sin(i * 311.7) * 29431.173) % 1) * 0.44 + 0.03,
-        size: (i % 5 === 0 ? 1.8 : i % 2 === 0 ? 1.25 : 0.85),
+        xRatio: Math.abs(rawX),
+        yRatio: Math.abs(rawY) * 0.44 + 0.03,
+        size: i % 5 === 0 ? 1.8 : i % 2 === 0 ? 1.25 : 0.85,
         baseAlpha: 0.25 + (i % 4) * 0.16,
         phase: i * 1.13,
         speed: 0.8 + (i % 5) * 0.35,
@@ -282,13 +285,19 @@ export class SkiplineEngine {
     }
   }
 
-  public clientToCanvasPoint(clientX: number, clientY: number): { x: number; y: number } {
+  /**
+   * Maps screen client coordinates into logical game canvas coordinates (0..width, 0..height),
+   * accounting for CSS transforms/scaling, viewport offset, and DPR.
+   */
+  public clientToGamePoint(clientX: number, clientY: number): { x: number; y: number } {
     const rect = this.canvas.getBoundingClientRect();
-    const cssW = Math.max(1, rect.width);
-    const cssH = Math.max(1, rect.height);
+    const renderedW = Math.max(1, rect.width);
+    const renderedH = Math.max(1, rect.height);
+    const clampedX = Math.min(Math.max(clientX - rect.left, 0), renderedW);
+    const clampedY = Math.min(Math.max(clientY - rect.top, 0), renderedH);
     return {
-      x: ((clientX - rect.left) / cssW) * this.width,
-      y: ((clientY - rect.top) / cssH) * this.height,
+      x: (clampedX / renderedW) * this.width,
+      y: (clampedY / renderedH) * this.height,
     };
   }
 
@@ -297,7 +306,6 @@ export class SkiplineEngine {
   }
 
   private getHopSpan(): number {
-    // Keep hop distance balanced across narrow portrait phones and wide desktop monitors
     return Math.min(Math.max(this.width * 0.43, 155), 340);
   }
 
@@ -305,38 +313,67 @@ export class SkiplineEngine {
     return Math.min(Math.max(this.width * 0.042, 24), 32);
   }
 
-  private getTimingWindows(skipIndex: number): { early: number; late: number; perfect: number } {
-    // Forgiving opening skips so first-time players feel the rhythm naturally
-    if (!this.tutorialDone && skipIndex < 2) {
-      return { early: 0.28, late: 0.38, perfect: 0.095 };
+  private getTimingWindowsMs(skipIndex: number): { earlyMs: number; lateMs: number; perfectMs: number } {
+    // Generous opening hit tolerance so first tap near the ring reliably registers
+    if (skipIndex === 0) {
+      return { earlyMs: 380, lateMs: 460, perfectMs: 120 };
     }
-    const early = Math.max(0.14, 0.24 - skipIndex * 0.0022);
-    const late = Math.max(0.16, 0.28 - skipIndex * 0.0026);
-    const perfect = Math.max(0.045, 0.075 - skipIndex * 0.0007);
-    return { early, late, perfect };
+    if (!this.tutorialDone && skipIndex === 1) {
+      return { earlyMs: 310, lateMs: 390, perfectMs: 100 };
+    }
+    const earlyMs = Math.max(150, 265 - skipIndex * 2.6);
+    const lateMs = Math.max(180, 315 - skipIndex * 3.0);
+    const perfectMs = Math.max(48, 82 - skipIndex * 0.8);
+    return { earlyMs, lateMs, perfectMs };
   }
 
-  private getTimingSnapshot(): TimingSnapshot {
-    const startScale = 3.2;
-    const scaleSlope = startScale - 1.0; // 2.2
-    const duration = Math.max(0.01, this.arcDuration);
-    const progress = this.arcElapsed / duration;
-    const deltaSec = this.arcElapsed - duration;
-    const targetRadius = this.getTargetRadius();
-    const windows = this.getTimingWindows(this.score);
+  private computeArcDurationMs(skipIndex: number): number {
+    if (skipIndex === 0) {
+      return 1400;
+    }
+    const baseSec = 0.62 + 0.56 * Math.exp(-skipIndex * 0.042);
+    if (skipIndex >= 4) {
+      const pattern = skipIndex % 5;
+      if (pattern === 2) return Math.round(baseSec * 0.91 * 1000);
+      if (pattern === 4) return Math.round(baseSec * 1.07 * 1000);
+    }
+    return Math.round(baseSec * 1000);
+  }
 
-    const ringScale = startScale - progress * scaleSlope;
+  private computeArcHeight(skipIndex: number, durationMs: number): number {
+    const baseH = Math.min(Math.max(this.height * 0.17, 76), 138);
+    const ratio = durationMs / 1100;
+    const bounceScale = Math.max(0.68, Math.min(1.16, ratio));
+    return baseH * bounceScale * (skipIndex === 0 ? 1.06 : 1);
+  }
+
+  /**
+   * Authoritative timing & ring calculation shared identically by rendering and hit evaluation.
+   */
+  public computeTimingAt(clockMs: number): TimingSnapshot {
+    const durationMs = Math.max(100, this.arcDurationMs);
+    const elapsedMs = Math.max(0, clockMs - this.arcStartClockMs);
+    const progress = elapsedMs / durationMs;
+    const deltaMs = elapsedMs - durationMs;
+    const targetRadius = this.getTargetRadius();
+    const windows = this.getTimingWindowsMs(this.score);
+
+    const ringScale = RING_START_SCALE - progress * RING_SCALE_SLOPE;
     const ringRadius = Math.max(4, targetRadius * ringScale);
-    const hitMaxScale = 1.0 + (windows.early / duration) * scaleSlope;
-    const hitMinScale = 1.0 - (windows.late / duration) * scaleSlope;
+    const hitMaxScale = 1.0 + (windows.earlyMs / durationMs) * RING_SCALE_SLOPE;
+    const hitMinScale = 1.0 - (windows.lateMs / durationMs) * RING_SCALE_SLOPE;
 
     const inHitWindow = ringScale <= hitMaxScale && ringScale >= hitMinScale;
-    const inPerfectBand = inHitWindow && Math.abs(deltaSec) <= windows.perfect;
+    const inPerfectBand = inHitWindow && Math.abs(deltaMs) <= windows.perfectMs;
     const isExpired = ringScale < hitMinScale;
 
     return {
+      clockMs,
+      arcStartClockMs: this.arcStartClockMs,
+      arcDurationMs: durationMs,
+      arcElapsedMs: elapsedMs,
       progress,
-      deltaSec,
+      deltaMs,
       targetRadius,
       ringScale,
       ringRadius,
@@ -348,40 +385,28 @@ export class SkiplineEngine {
     };
   }
 
-  private computeArcDuration(skipIndex: number): number {
-    if (!this.tutorialDone && skipIndex === 0) {
-      return 1.32;
-    }
-    // Smooth asymptotic speed ramp
-    const base = 0.60 + 0.52 * Math.exp(-skipIndex * 0.042);
-    // Subtle rhythmic cadence variations after skip 4 so consecutive skips feel alive
-    if (skipIndex >= 4) {
-      const pattern = skipIndex % 5;
-      if (pattern === 2) return base * 0.91;
-      if (pattern === 4) return base * 1.07;
-    }
-    return base;
-  }
-
-  private computeArcHeight(skipIndex: number, duration: number): number {
-    const baseH = Math.min(Math.max(this.height * 0.17, 76), 138);
-    const ratio = duration / 1.08;
-    const bounceScale = Math.max(0.68, Math.min(1.16, ratio));
-    return baseH * bounceScale * (skipIndex === 0 ? 1.05 : 1);
+  public getState(): GameState {
+    return this.state;
   }
 
   public start(): void {
     if (this.rafId !== null) return;
-    this.lastTimestamp = performance.now();
-    const loop = (now: number) => {
-      const rawDt = (now - this.lastTimestamp) / 1000;
-      this.lastTimestamp = now;
+    this.lastRafNowMs = performance.now();
+    const tick = (now: number) => {
+      const rawDt = (now - this.lastRafNowMs) / 1000;
+      this.lastRafNowMs = now;
       const dt = Math.min(Math.max(rawDt, 0), 0.05);
-      this.update(dt);
+
+      if (this.state !== 'PAUSED') {
+        this.clockMs += dt * 1000;
+        this.ambientTime += dt;
+        this.update(dt);
+      }
+
       this.render();
-      this.rafId = requestAnimationFrame(loop);
+      this.rafId = requestAnimationFrame(tick);
     };
-    this.rafId = requestAnimationFrame(loop);
+    this.rafId = requestAnimationFrame(tick);
   }
 
   public destroy(): void {
@@ -391,27 +416,32 @@ export class SkiplineEngine {
     }
   }
 
+  private transitionToState(nextState: GameState): void {
+    this.state = nextState;
+    this.emitHud();
+  }
+
   public startRun(): void {
     this.audio.unlock();
     this.audio.playStart();
 
-    this.state = 'PLAYING';
     this.score = 0;
     this.isNewBest = false;
     this.perfectCount = 0;
     this.streakPerfect = 0;
     this.lastQuality = null;
     this.missReason = '';
+    this.missDetail = '';
     this.sinking = false;
     this.sinkTimer = 0;
-    this.hitstopTimer = 0;
+    this.missedRingRadius = null;
+    this.visualHitstopTimer = 0;
     this.shakeTimer = 0;
     this.trail = [];
     this.clearEffects();
 
     const waterY = this.getWaterLineY();
     const hopSpan = this.getHopSpan();
-    // Place launch on the left side of screen and target nicely right-of-center
     this.cameraX = 0;
     this.targetCameraX = 0;
     this.launchX = this.width * 0.5 - hopSpan * 0.52;
@@ -419,9 +449,11 @@ export class SkiplineEngine {
     this.targetX = this.launchX + hopSpan;
     this.targetY = waterY + 34;
 
-    this.arcDuration = this.computeArcDuration(0);
-    this.arcHeight = this.computeArcHeight(0, this.arcDuration);
-    this.arcElapsed = 0;
+    this.arcStartClockMs = this.clockMs;
+    this.arcDurationMs = this.computeArcDurationMs(0);
+    this.arcHeight = this.computeArcHeight(0, this.arcDurationMs);
+    this.currentTiming = this.computeTimingAt(this.clockMs);
+
     this.stoneX = this.launchX;
     this.stoneY = this.launchY;
     this.stoneRotation = -0.18;
@@ -429,32 +461,33 @@ export class SkiplineEngine {
     this.stoneScaleY = 1;
     this.lastTutorialSweetSpot = false;
 
-    // Gentle launch ripple at start point
     this.spawnRipple(this.launchX, this.launchY, '#7dd3fc', 42, 1.5);
-    this.emitHud();
+    this.transitionToState('PLAYING');
   }
 
   public togglePause(): void {
     if (this.state === 'PLAYING' && !this.sinking) {
-      this.state = 'PAUSED';
-      this.emitHud();
+      this.transitionToState('PAUSED');
     } else if (this.state === 'PAUSED') {
-      this.state = 'PLAYING';
-      this.lastTimestamp = performance.now();
-      this.emitHud();
+      this.lastRafNowMs = performance.now();
+      this.transitionToState('PLAYING');
     }
   }
 
   public returnToTitle(): void {
-    this.state = 'TITLE_MENU';
     this.sinking = false;
+    this.missedRingRadius = null;
+    this.currentTiming = null;
     this.trail = [];
     this.clearEffects();
     this.resetDemoArc();
-    this.emitHud();
+    this.transitionToState('TITLE_MENU');
   }
 
-  public handlePrimaryAction(clientX?: number, clientY?: number): void {
+  /**
+   * Single authoritative input entry point for pointerdown, touchstart, click fallback, and Space/Enter.
+   */
+  public handleInput(payload: InputEventPayload): void {
     this.audio.unlock();
 
     if (this.state === 'TITLE_MENU' || this.state === 'GAME_OVER') {
@@ -471,28 +504,41 @@ export class SkiplineEngine {
       return;
     }
 
-    // Prevent accidental double-tap within 100ms of launching a skip
-    if (this.arcElapsed < 0.10) {
+    // Map client coordinates into logical canvas space & spawn subtle tap indicator on water
+    let tapCanvasPoint: { x: number; y: number } | null = null;
+    if (typeof payload.clientX === 'number' && typeof payload.clientY === 'number') {
+      tapCanvasPoint = this.clientToGamePoint(payload.clientX, payload.clientY);
+      this.spawnRipple(
+        tapCanvasPoint.x + this.cameraX,
+        tapCanvasPoint.y,
+        'rgba(186, 230, 253, 0.45)',
+        24,
+        1.1
+      );
+    }
+
+    // Evaluate against the exact authoritative clock + intra-frame offset capped to <= 32ms
+    const intraFrameMs = Math.min(Math.max(performance.now() - this.lastRafNowMs, 0), 32);
+    const evalClockMs = this.clockMs + intraFrameMs;
+    const timing = this.computeTimingAt(evalClockMs);
+
+    // Ignore accidental ultra-early double-tap right at arc launch (< 110ms)
+    if (timing.arcElapsedMs < 110) {
       return;
     }
 
-    // Map screen tap coordinates into logical canvas space when provided
-    if (typeof clientX === 'number' && typeof clientY === 'number') {
-      this.clientToCanvasPoint(clientX, clientY);
-    }
-
-    const timing = this.getTimingSnapshot();
-
     if (timing.inHitWindow) {
-      this.executeSkip(timing.inPerfectBand);
+      this.resolveSkipHit(timing);
     } else if (timing.ringScale > timing.hitMaxScale) {
-      this.triggerSink('Too early');
+      this.resolveMiss('Too early', timing);
     } else {
-      this.triggerSink('Too late');
+      this.resolveMiss('Too late', timing);
     }
   }
 
-  private executeSkip(isPerfect: boolean): void {
+  private resolveSkipHit(timing: TimingSnapshot): void {
+    const isPerfect = timing.inPerfectBand;
+
     this.score += 1;
     if (this.score > this.bestScore) {
       this.bestScore = this.score;
@@ -513,18 +559,16 @@ export class SkiplineEngine {
       this.saveTutorialDone();
     }
 
-    // Audio & tactile micro-impact
     this.audio.playSkip(this.score, isPerfect);
 
     if (!this.reducedMotion) {
-      this.hitstopTimer = isPerfect ? 0.042 : 0.026;
+      this.visualHitstopTimer = isPerfect ? 0.036 : 0.022;
       if (isPerfect) {
         this.shakeTimer = 0.14;
         this.shakeMagnitude = 2.6;
       }
     }
 
-    // Visual splash at target impact point
     const impactX = this.targetX;
     const impactY = this.targetY;
 
@@ -540,56 +584,62 @@ export class SkiplineEngine {
       this.spawnSplashDroplets(impactX, impactY, 10, false);
     }
 
-    // Squash stone momentarily on bounce
     this.stoneScaleX = 1.35;
     this.stoneScaleY = 0.65;
     this.stoneSquashTimer = 0.14;
 
-    // Advance to next arc
     const waterY = this.getWaterLineY();
     const hopSpan = this.getHopSpan() * (0.94 + Math.random() * 0.12);
     this.launchX = impactX;
     this.launchY = impactY;
     this.targetX = impactX + hopSpan;
-    // Slight organic drift on the lake plane
     this.targetY = waterY + 22 + Math.sin(this.score * 1.7) * 12 + 10;
 
-    // Smooth camera pan so upcoming midpoint sits cleanly centered
     this.targetCameraX = (this.launchX + this.targetX) * 0.5 - this.width * 0.5;
 
-    this.arcDuration = this.computeArcDuration(this.score);
-    this.arcHeight = this.computeArcHeight(this.score, this.arcDuration);
-    this.arcElapsed = 0;
+    // Anchor next arc cleanly to the evaluation timestamp so clock stays seamless
+    this.arcStartClockMs = Math.max(this.clockMs, timing.clockMs);
+    this.arcDurationMs = this.computeArcDurationMs(this.score);
+    this.arcHeight = this.computeArcHeight(this.score, this.arcDurationMs);
+    this.currentTiming = this.computeTimingAt(this.clockMs);
     this.lastTutorialSweetSpot = false;
 
     this.emitHud();
   }
 
-  private triggerSink(reason: MissReason): void {
+  private resolveMiss(reason: MissReason, timing: TimingSnapshot): void {
     if (this.sinking) return;
     this.sinking = true;
     this.sinkTimer = 0;
     this.missReason = reason;
+    this.missDetail =
+      reason === 'Too early'
+        ? 'Tapped before the outer ring reached the ripple.'
+        : 'Outer ring passed the ripple before your tap.';
     this.streakPerfect = 0;
-    this.sinkStartY = this.stoneY;
+    this.missedRingRadius = timing.ringRadius;
     this.sinkVy = reason === 'Too early' ? 280 : 120;
 
     this.audio.playSink();
 
     if (!this.reducedMotion) {
-      this.hitstopTimer = 0.045;
+      this.visualHitstopTimer = 0.04;
       this.shakeTimer = 0.24;
       this.shakeMagnitude = 5.0;
     }
 
-    // Heavy plunge splash
     const splashX = this.stoneX;
     const splashY = Math.max(this.stoneY, this.targetY);
-    this.spawnRipple(splashX, splashY, '#fb7185', 70, 2.2);
+    this.spawnRipple(splashX, splashY, '#fb7185', 74, 2.2);
     this.spawnRipple(splashX, splashY, '#94a3b8', 48, 1.5);
     this.spawnSplashDroplets(splashX, splashY, 14, false, '#cbd5e1');
     this.spawnSinkBubbles(splashX, splashY + 8);
-    this.spawnLabel(splashX, splashY - 26, reason, '#fda4af');
+    this.spawnLabel(
+      splashX,
+      splashY - 28,
+      reason === 'Too early' ? 'Too early!' : 'Too late!',
+      '#fda4af'
+    );
 
     this.emitHud();
   }
@@ -600,8 +650,8 @@ export class SkiplineEngine {
     this.demoLaunchX = this.cameraX + this.width * 0.24;
     this.demoTargetX = this.demoLaunchX + hopSpan;
     this.demoY = waterY + 36;
-    this.demoElapsed = 0;
-    this.demoDuration = 1.15;
+    this.demoStartClockMs = this.clockMs;
+    this.demoDurationMs = 1150;
   }
 
   private clearEffects(): void {
@@ -625,7 +675,7 @@ export class SkiplineEngine {
     slot.radius = 6;
     slot.maxRadius = maxRadius;
     slot.alpha = 0.9;
-    slot.speed = maxRadius * 1.15;
+    slot.speed = maxRadius * 1.2;
     slot.color = color;
     slot.lineWidth = lineWidth;
   }
@@ -685,45 +735,32 @@ export class SkiplineEngine {
     slot.x = x;
     slot.y = y;
     slot.text = text;
-    slot.subtext = '';
     slot.alpha = 1;
     slot.vy = -34;
     slot.life = 0;
-    slot.maxLife = 0.72;
+    slot.maxLife = 0.82;
     slot.color = color;
   }
 
   private update(dt: number): void {
-    if (this.state === 'PAUSED') {
-      return;
+    if (this.visualHitstopTimer > 0) {
+      this.visualHitstopTimer = Math.max(0, this.visualHitstopTimer - dt);
     }
 
-    this.ambientTime += dt;
-
-    // Hitstop freeze for tactile impact weight
-    if (this.hitstopTimer > 0) {
-      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
-      return;
-    }
-
-    // Decay camera shake
     if (this.shakeTimer > 0) {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
     }
 
-    // Smooth camera pan
     if (this.state === 'PLAYING' || this.state === 'GAME_OVER') {
       const camLerp = 1 - Math.exp(-6.5 * dt);
       this.cameraX += (this.targetCameraX - this.cameraX) * camLerp;
     } else if (this.state === 'TITLE_MENU') {
-      // Gentle scenic pan on the moonlit lake
       if (!this.reducedMotion) {
         this.cameraX += 26 * dt;
       }
-      this.updateTitleDemo(dt);
+      this.updateTitleDemo();
     }
 
-    // Update active gameplay arc
     if (this.state === 'PLAYING') {
       if (this.sinking) {
         this.updateSinking(dt);
@@ -732,7 +769,6 @@ export class SkiplineEngine {
       }
     }
 
-    // Stone squash/stretch recovery
     if (this.stoneSquashTimer > 0) {
       this.stoneSquashTimer = Math.max(0, this.stoneSquashTimer - dt);
       const t = 1 - this.stoneSquashTimer / 0.14;
@@ -743,15 +779,15 @@ export class SkiplineEngine {
     this.updateEffects(dt);
   }
 
-  private updateTitleDemo(dt: number): void {
-    this.demoElapsed += dt;
-    if (this.demoElapsed >= this.demoDuration) {
+  private updateTitleDemo(): void {
+    const elapsed = this.clockMs - this.demoStartClockMs;
+    if (elapsed >= this.demoDurationMs) {
       this.spawnRipple(this.demoTargetX, this.demoY, '#5eead4', 66, 1.6);
       this.spawnSplashDroplets(this.demoTargetX, this.demoY, 6, false);
       const hopSpan = this.getHopSpan();
       this.demoLaunchX = this.demoTargetX;
       this.demoTargetX = this.demoLaunchX + hopSpan;
-      this.demoElapsed = 0;
+      this.demoStartClockMs = this.clockMs;
       if (this.demoLaunchX - this.cameraX > this.width * 0.9) {
         this.demoLaunchX = this.cameraX + this.width * 0.18;
         this.demoTargetX = this.demoLaunchX + hopSpan;
@@ -760,42 +796,37 @@ export class SkiplineEngine {
   }
 
   private updateActiveArc(dt: number): void {
-    this.arcElapsed += dt;
-    const timing = this.getTimingSnapshot();
+    const timing = this.computeTimingAt(this.clockMs);
+    this.currentTiming = timing;
 
-    // Check late miss window expiration using the same shared ring/timing state
     if (timing.isExpired) {
-      this.triggerSink('Too late');
+      this.resolveMiss('Too late', timing);
       return;
     }
 
     const rawT = timing.progress;
     const t = Math.min(rawT, 1.0);
 
-    // Parabolic flight from launch to target
     this.stoneX = this.launchX + (this.targetX - this.launchX) * t;
     const baseLinearY = this.launchY + (this.targetY - this.launchY) * t;
     const parabola = 4 * this.arcHeight * t * (1 - t);
     this.stoneY = baseLinearY - parabola;
 
-    // If inside late grace window (> 1.0), stone skims gently along the ripple surface
     if (rawT > 1.0) {
       const overshoot = rawT - 1.0;
-      this.stoneX += overshoot * 52;
-      this.stoneY = this.targetY + overshoot * 14;
+      this.stoneX += overshoot * 50;
+      this.stoneY = this.targetY + overshoot * 12;
     }
 
     if (!this.reducedMotion) {
       this.stoneRotation += dt * 7.5;
     }
 
-    // Record short luminous flight trail
     this.trail.push({ x: this.stoneX, y: this.stoneY, alpha: 0.55 });
     if (this.trail.length > 16) {
       this.trail.shift();
     }
 
-    // Notify React HUD when entering/leaving tutorial sweet spot
     if (!this.tutorialDone && this.score < 2) {
       const inSweetSpot = timing.inHitWindow;
       if (inSweetSpot !== this.lastTutorialSweetSpot) {
@@ -807,16 +838,14 @@ export class SkiplineEngine {
 
   private updateSinking(dt: number): void {
     this.sinkTimer += dt;
-    // Stone settles down into dark water
-    this.stoneX += 38 * dt;
+    this.stoneX += 36 * dt;
     this.sinkVy += 340 * dt;
     this.stoneY += this.sinkVy * dt * 0.35;
     this.stoneRotation += 2.2 * dt;
 
     if (this.sinkTimer >= this.sinkDuration) {
       this.sinking = false;
-      this.state = 'GAME_OVER';
-      this.emitHud();
+      this.transitionToState('GAME_OVER');
     }
   }
 
@@ -869,7 +898,6 @@ export class SkiplineEngine {
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
-    // Camera shake offset
     let shakeX = 0;
     let shakeY = 0;
     if (this.shakeTimer > 0 && !this.reducedMotion) {
@@ -893,7 +921,8 @@ export class SkiplineEngine {
       const twinkle = this.reducedMotion
         ? 1
         : 0.72 + 0.28 * Math.sin(this.ambientTime * star.speed + star.phase);
-      const sx = ((star.xRatio * this.width - this.cameraX * 0.03) % this.width + this.width) % this.width;
+      const sx =
+        (((star.xRatio * this.width - this.cameraX * 0.03) % this.width) + this.width) % this.width;
       const sy = star.yRatio * this.height;
       if (sy > waterY - 24) continue;
       ctx.fillStyle = `rgba(226, 238, 255, ${(star.baseAlpha * twinkle).toFixed(3)})`;
@@ -907,7 +936,14 @@ export class SkiplineEngine {
     const moonY = Math.max(78, waterY * 0.28);
     const moonRadius = Math.min(Math.max(this.width * 0.045, 22), 34);
 
-    const haloGrad = ctx.createRadialGradient(moonX, moonY, moonRadius * 0.6, moonX, moonY, moonRadius * 4.5);
+    const haloGrad = ctx.createRadialGradient(
+      moonX,
+      moonY,
+      moonRadius * 0.6,
+      moonX,
+      moonY,
+      moonRadius * 4.5
+    );
     haloGrad.addColorStop(0, 'rgba(203, 229, 255, 0.28)');
     haloGrad.addColorStop(0.45, 'rgba(125, 211, 252, 0.07)');
     haloGrad.addColorStop(1, 'rgba(11, 24, 45, 0)');
@@ -921,7 +957,6 @@ export class SkiplineEngine {
     ctx.arc(moonX, moonY, moonRadius, 0, Math.PI * 2);
     ctx.fill();
 
-    // Subtle moon craters
     ctx.fillStyle = 'rgba(148, 178, 212, 0.16)';
     ctx.beginPath();
     ctx.arc(moonX - moonRadius * 0.26, moonY - moonRadius * 0.14, moonRadius * 0.24, 0, Math.PI * 2);
@@ -939,7 +974,6 @@ export class SkiplineEngine {
     ctx.fillStyle = lakeGrad;
     ctx.fillRect(0, waterY, this.width, this.height - waterY);
 
-    // Crisp horizon glint
     ctx.strokeStyle = 'rgba(165, 220, 255, 0.18)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -947,39 +981,47 @@ export class SkiplineEngine {
     ctx.lineTo(this.width, waterY);
     ctx.stroke();
 
-    // Moon reflection shimmer column on water
     const shimmerCount = 15;
     for (let i = 0; i < shimmerCount; i++) {
       const progress = i / shimmerCount;
       const ry = waterY + 8 + Math.pow(progress, 1.35) * (this.height - waterY - 18);
-      const sway = this.reducedMotion ? 0 : Math.sin(this.ambientTime * 1.9 + i * 1.1) * (4 + progress * 10);
+      const sway = this.reducedMotion
+        ? 0
+        : Math.sin(this.ambientTime * 1.9 + i * 1.1) * (4 + progress * 10);
       const bandWidth = moonRadius * (1.5 - progress * 0.55) + Math.sin(i * 2.1) * 8;
-      const alpha = (0.16 - progress * 0.12) * (this.reducedMotion ? 1 : 0.75 + 0.25 * Math.sin(this.ambientTime * 2.4 + i));
+      const alpha =
+        (0.16 - progress * 0.12) *
+        (this.reducedMotion ? 1 : 0.75 + 0.25 * Math.sin(this.ambientTime * 2.4 + i));
       ctx.fillStyle = `rgba(214, 236, 255, ${Math.max(0.02, alpha).toFixed(3)})`;
       ctx.beginPath();
       ctx.roundRect(moonX - bandWidth * 0.5 + sway, ry, bandWidth, 2 + progress * 1.5, 2);
       ctx.fill();
     }
 
-    // Subtle ambient horizontal water lines scrolling with camera
     ctx.strokeStyle = 'rgba(148, 197, 235, 0.06)';
     ctx.lineWidth = 1;
     for (let i = 0; i < 8; i++) {
       const wy = waterY + 22 + i * ((this.height - waterY - 30) / 8);
-      const wx = ((((i * 193) - this.cameraX * (0.45 + i * 0.06)) % (this.width + 180)) + this.width + 180) % (this.width + 180) - 90;
+      const wx =
+        ((((i * 193 - this.cameraX * (0.45 + i * 0.06)) % (this.width + 180)) +
+          this.width +
+          180) %
+          (this.width + 180)) -
+        90;
       ctx.beginPath();
       ctx.moveTo(wx, wy);
       ctx.lineTo(wx + 70 + (i % 3) * 30, wy);
       ctx.stroke();
     }
 
-    // Apply camera transform + shake for world-space gameplay objects
     ctx.save();
     ctx.translate(-this.cameraX + shakeX, shakeY);
 
-    // 6. Active Target Ripple & Shrinking Timing Ring (during PLAYING)
-    if (this.state === 'PLAYING' && !this.sinking) {
-      this.renderTargetAndTimingRing(ctx);
+    // 6. Active Target Ripple & Shrinking Timing Ring
+    if (this.state === 'PLAYING' && !this.sinking && this.currentTiming) {
+      this.renderTargetAndTimingRing(ctx, this.currentTiming);
+    } else if (this.sinking && this.missedRingRadius !== null) {
+      this.renderMissRingFlash(ctx, this.missedRingRadius);
     }
 
     // 7. Expanding Splash Ripples
@@ -996,7 +1038,7 @@ export class SkiplineEngine {
 
     // 8. Title Screen Ambient Stone
     if (this.state === 'TITLE_MENU') {
-      const t = this.demoElapsed / this.demoDuration;
+      const t = Math.min(1, Math.max(0, (this.clockMs - this.demoStartClockMs) / this.demoDurationMs));
       const dx = this.demoLaunchX + (this.demoTargetX - this.demoLaunchX) * t;
       const dy = this.demoY - 4 * 82 * t * (1 - t);
       this.renderStoneShadow(ctx, dx, this.demoY, dy);
@@ -1005,7 +1047,6 @@ export class SkiplineEngine {
 
     // 9. Gameplay Stone, Trail, & Shadow
     if (this.state === 'PLAYING' || (this.state === 'GAME_OVER' && this.missReason !== '')) {
-      // Motion trail
       if (this.trail.length > 1 && !this.sinking) {
         for (let i = 0; i < this.trail.length - 1; i++) {
           const p = this.trail[i];
@@ -1020,11 +1061,11 @@ export class SkiplineEngine {
       }
 
       if (this.sinking || this.state === 'GAME_OVER') {
-        // Clip stone behind water surface fade when sinking
         const sinkAlpha = Math.max(0, 1 - this.sinkTimer / this.sinkDuration);
         this.renderStone(ctx, this.stoneX, this.stoneY, this.stoneRotation, 1, 1, sinkAlpha * 0.75);
       } else {
-        const shadowY = this.launchY + (this.targetY - this.launchY) * Math.min(1, this.arcElapsed / this.arcDuration);
+        const t = Math.min(1, this.currentTiming ? this.currentTiming.progress : 0);
+        const shadowY = this.launchY + (this.targetY - this.launchY) * t;
         this.renderStoneShadow(ctx, this.stoneX, shadowY, this.stoneY);
         this.renderStone(
           ctx,
@@ -1057,7 +1098,7 @@ export class SkiplineEngine {
     }
     ctx.globalAlpha = 1;
 
-    // 11. Floating Feedback Labels ("PERFECT", "Too early", "Too late")
+    // 11. Floating Feedback Labels
     for (const l of this.labels) {
       if (!l.active) continue;
       ctx.globalAlpha = l.alpha;
@@ -1073,7 +1114,6 @@ export class SkiplineEngine {
   }
 
   private renderShoreline(ctx: CanvasRenderingContext2D, waterY: number): void {
-    // Distant mountain ridge (slow parallax)
     const ridgeOffset = -(this.cameraX * 0.08) % 600;
     ctx.fillStyle = '#0c1c33';
     ctx.beginPath();
@@ -1090,7 +1130,6 @@ export class SkiplineEngine {
     ctx.closePath();
     ctx.fill();
 
-    // Closer pine tree treeline silhouette
     const treeSpan = 420;
     const treeShift = -(this.cameraX * 0.16);
     const startTile = Math.floor(-treeShift / treeSpan) - 1;
@@ -1114,9 +1153,26 @@ export class SkiplineEngine {
     ctx.fill();
   }
 
-  private renderTargetAndTimingRing(ctx: CanvasRenderingContext2D): void {
-    const timing = this.getTimingSnapshot();
-    const { targetRadius, ringRadius, progress, inHitWindow, inPerfectBand } = timing;
+  private renderTargetAndTimingRing(ctx: CanvasRenderingContext2D, timing: TimingSnapshot): void {
+    const { targetRadius, ringRadius, hitMaxScale, progress, inHitWindow, inPerfectBand } = timing;
+
+    // Subtle outer entry threshold halo so the hit zone is visibly readable
+    ctx.save();
+    ctx.strokeStyle = 'rgba(94, 234, 212, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    ctx.ellipse(
+      this.targetX,
+      this.targetY,
+      targetRadius * hitMaxScale,
+      targetRadius * hitMaxScale * 0.45,
+      0,
+      0,
+      Math.PI * 2
+    );
+    ctx.stroke();
+    ctx.restore();
 
     // Glowing target pool on water
     const glowGrad = ctx.createRadialGradient(
@@ -1130,7 +1186,7 @@ export class SkiplineEngine {
     glowGrad.addColorStop(
       0,
       inPerfectBand
-        ? 'rgba(252, 211, 77, 0.36)'
+        ? 'rgba(252, 211, 77, 0.38)'
         : inHitWindow
           ? 'rgba(94, 234, 212, 0.36)'
           : 'rgba(94, 234, 212, 0.24)'
@@ -1139,7 +1195,15 @@ export class SkiplineEngine {
     glowGrad.addColorStop(1, 'rgba(94, 234, 212, 0)');
     ctx.fillStyle = glowGrad;
     ctx.beginPath();
-    ctx.ellipse(this.targetX, this.targetY, targetRadius * 1.9, targetRadius * 1.9 * 0.45, 0, 0, Math.PI * 2);
+    ctx.ellipse(
+      this.targetX,
+      this.targetY,
+      targetRadius * 1.9,
+      targetRadius * 1.9 * 0.45,
+      0,
+      0,
+      Math.PI * 2
+    );
     ctx.fill();
 
     // Inner stationary target ripple ring
@@ -1159,8 +1223,8 @@ export class SkiplineEngine {
     ctx.ellipse(this.targetX, this.targetY, 4.5, 2.2, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Shrinking timing ring driven directly by shared TimingSnapshot
-    const ringAlpha = Math.min(1, 0.35 + progress * 0.7);
+    // Shrinking outer timing ring driven by the exact shared TimingSnapshot
+    const ringAlpha = Math.min(1, 0.38 + progress * 0.65);
     ctx.save();
     ctx.globalAlpha = ringAlpha;
     ctx.strokeStyle = inPerfectBand
@@ -1168,9 +1232,28 @@ export class SkiplineEngine {
       : inHitWindow
         ? '#5eead4'
         : 'rgba(224, 242, 254, 0.85)';
-    ctx.lineWidth = inHitWindow ? 2.8 : 1.85;
+    ctx.lineWidth = inHitWindow ? 2.9 : 1.9;
     ctx.beginPath();
     ctx.ellipse(this.targetX, this.targetY, ringRadius, ringRadius * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private renderMissRingFlash(ctx: CanvasRenderingContext2D, missedRadius: number): void {
+    const fade = Math.max(0, 1 - this.sinkTimer / this.sinkDuration);
+    const targetRadius = this.getTargetRadius();
+    ctx.save();
+    ctx.globalAlpha = fade * 0.85;
+    ctx.strokeStyle = 'rgba(251, 113, 133, 0.65)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.ellipse(this.targetX, this.targetY, targetRadius, targetRadius * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fb7185';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(this.targetX, this.targetY, missedRadius, missedRadius * 0.45, 0, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
   }
@@ -1204,19 +1287,16 @@ export class SkiplineEngine {
     ctx.rotate(rotation);
     ctx.scale(scaleX, scaleY);
 
-    // Smooth flat river stone silhouette
     ctx.fillStyle = '#94a3b8';
     ctx.beginPath();
     ctx.ellipse(0, 0, 12.5, 5.2, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Underside shadow
     ctx.fillStyle = '#334155';
     ctx.beginPath();
     ctx.ellipse(0, 1.5, 11.2, 3.2, 0, 0, Math.PI);
     ctx.fill();
 
-    // Moonlight specular gleam on top edge
     ctx.fillStyle = '#f1f5f9';
     ctx.beginPath();
     ctx.ellipse(-2.5, -2.0, 6.2, 1.7, -0.1, 0, Math.PI * 2);
@@ -1226,8 +1306,10 @@ export class SkiplineEngine {
   }
 
   private emitHud(): void {
-    const showTutorialHint = this.state === 'PLAYING' && !this.sinking && !this.tutorialDone && this.score < 2;
-    const tutorialSweetSpot = showTutorialHint && this.getTimingSnapshot().inHitWindow;
+    const showTutorialHint =
+      this.state === 'PLAYING' && !this.sinking && !this.tutorialDone && this.score < 2;
+    const tutorialSweetSpot =
+      showTutorialHint && (this.currentTiming?.inHitWindow ?? this.computeTimingAt(this.clockMs).inHitWindow);
 
     this.onHudChange({
       state: this.state,
@@ -1239,6 +1321,7 @@ export class SkiplineEngine {
       tutorialSweetSpot,
       lastQuality: this.lastQuality,
       missReason: this.missReason,
+      missDetail: this.missDetail,
       isNewBest: this.isNewBest,
     });
   }

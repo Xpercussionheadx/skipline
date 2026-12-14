@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { TitleLockup } from './components/TitleLockup';
 import { SkipAudioEngine } from './game/audio';
 import { SkiplineEngine } from './game/engine';
-import { HudSnapshot } from './game/types';
+import { HudSnapshot, InputSource } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
   state: 'TITLE_MENU',
@@ -14,6 +14,7 @@ const INITIAL_HUD: HudSnapshot = {
   tutorialSweetSpot: false,
   lastQuality: null,
   missReason: '',
+  missDetail: '',
   isNewBest: false,
 };
 
@@ -66,11 +67,14 @@ function PauseIcon() {
 }
 
 export default function App() {
+  const surfaceRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<SkiplineEngine | null>(null);
   const audioRef = useRef<SkipAudioEngine | null>(null);
+
   const gameOverTimeRef = useRef<number>(0);
-  const lastPointerActionRef = useRef<number>(0);
+  const lastTouchTimeRef = useRef<number>(0);
+  const lastPointerTimeRef = useRef<number>(0);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [muted, setMuted] = useState<boolean>(() => {
@@ -136,15 +140,85 @@ export default function App() {
     engineRef.current?.togglePause();
   }, []);
 
-  const triggerSkipOrStart = useCallback(
-    (clientX?: number, clientY?: number) => {
-      if (hud.state === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
+  const dispatchPlaySurfaceInput = useCallback(
+    (source: InputSource, clientX?: number, clientY?: number) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const currentState = engine.getState();
+
+      if (currentState === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
         return;
       }
-      engineRef.current?.handlePrimaryAction(clientX, clientY);
+      if (source !== 'keyboard' && currentState !== 'TITLE_MENU' && currentState !== 'PLAYING') {
+        return;
+      }
+
+      engine.handleInput({ source, clientX, clientY });
     },
-    [hud.state]
+    []
   );
+
+  // Bind pointerdown, non-passive touchstart, and compatibility-deduped click on the entire play surface
+  useEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return;
+
+    const isButtonTarget = (target: EventTarget | null): boolean => {
+      return target instanceof Element && Boolean(target.closest('button'));
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (isButtonTarget(e.target)) return;
+      const engine = engineRef.current;
+      if (!engine) return;
+      const state = engine.getState();
+      if (state !== 'TITLE_MENU' && state !== 'PLAYING') return;
+
+      // Prevent synthetic mouse/click compatibility events and browser gestures on play surface
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+      const touch = e.changedTouches[0];
+      lastTouchTimeRef.current = performance.now();
+      dispatchPlaySurfaceInput('touch', touch?.clientX, touch?.clientY);
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (isButtonTarget(e.target)) return;
+      const engine = engineRef.current;
+      if (!engine) return;
+      const state = engine.getState();
+      if (state !== 'TITLE_MENU' && state !== 'PLAYING') return;
+
+      const now = performance.now();
+      // Deduplicate compatibility pointerdown fired from the same touch tap
+      if (e.pointerType === 'touch' && now - lastTouchTimeRef.current < 120) {
+        return;
+      }
+      lastPointerTimeRef.current = now;
+      dispatchPlaySurfaceInput('pointer', e.clientX, e.clientY);
+    };
+
+    const onClick = (e: MouseEvent) => {
+      if (isButtonTarget(e.target)) return;
+      const now = performance.now();
+      if (now - lastTouchTimeRef.current < 450 || now - lastPointerTimeRef.current < 450) {
+        return;
+      }
+      dispatchPlaySurfaceInput('click', e.clientX, e.clientY);
+    };
+
+    surface.addEventListener('touchstart', onTouchStart, { passive: false });
+    surface.addEventListener('pointerdown', onPointerDown);
+    surface.addEventListener('click', onClick);
+
+    return () => {
+      surface.removeEventListener('touchstart', onTouchStart);
+      surface.removeEventListener('pointerdown', onPointerDown);
+      surface.removeEventListener('click', onClick);
+    };
+  }, [dispatchPlaySurfaceInput]);
 
   // Keyboard support: Space/Enter to start/skip/restart, M to mute, Esc/P to pause
   useEffect(() => {
@@ -158,7 +232,7 @@ export default function App() {
           return;
         }
         e.preventDefault();
-        triggerSkipOrStart();
+        dispatchPlaySurfaceInput('keyboard');
         return;
       }
 
@@ -169,7 +243,8 @@ export default function App() {
       }
 
       if (e.code === 'Escape' || e.key === 'p' || e.key === 'P') {
-        if (hud.state === 'PLAYING' || hud.state === 'PAUSED') {
+        const currentState = engineRef.current?.getState();
+        if (currentState === 'PLAYING' || currentState === 'PAUSED') {
           e.preventDefault();
           handleTogglePause();
         }
@@ -178,36 +253,14 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud.state, triggerSkipOrStart, handleToggleMute, handleTogglePause]);
-
-  // Full-viewport playfield pointer handler (zero 300ms mobile click delay)
-  const handlePlayfieldPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const target = e.target as HTMLElement;
-    if (target.closest('button')) return;
-
-    if (hud.state === 'TITLE_MENU' || hud.state === 'PLAYING') {
-      lastPointerActionRef.current = performance.now();
-      triggerSkipOrStart(e.clientX, e.clientY);
-    }
-  };
-
-  // Fallback for synthetic click events that don't dispatch pointerdown
-  const handlePlayfieldClick = (e: React.MouseEvent<HTMLElement>) => {
-    const target = e.target as HTMLElement;
-    if (target.closest('button')) return;
-    if (performance.now() - lastPointerActionRef.current < 350) return;
-
-    if (hud.state === 'TITLE_MENU' || hud.state === 'PLAYING') {
-      triggerSkipOrStart(e.clientX, e.clientY);
-    }
-  };
+  }, [dispatchPlaySurfaceInput, handleToggleMute, handleTogglePause]);
 
   return (
     <main
+      ref={surfaceRef}
+      data-game-state={hud.state}
+      data-score={hud.score}
       className="relative w-full h-[100dvh] overflow-hidden bg-[#07111e] text-[#eef4fb] touch-none"
-      onPointerDown={handlePlayfieldPointerDown}
-      onClick={handlePlayfieldClick}
     >
       {/* Isolated 60fps Canvas Layer */}
       <div className="absolute inset-0">
@@ -380,6 +433,11 @@ export default function App() {
             <p className="text-xs font-medium tracking-wide text-[#fda4af]">
               Stone sank · {hud.missReason || 'Missed ripple'}
             </p>
+            {hud.missDetail && (
+              <p className="mt-1 text-xs text-slate-400">
+                {hud.missDetail}
+              </p>
+            )}
             <h2
               id="gameover-title"
               className="mt-2 font-mono-num text-5xl sm:text-6xl font-bold tracking-tight text-white"
