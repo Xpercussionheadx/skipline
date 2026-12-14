@@ -1,0 +1,6 @@
+{
+  "name": "SKIPLINE",
+  "description": "Tap on the glowing ripple to skip your stone across a moonlit lake in this rhythm-timing arcade game.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

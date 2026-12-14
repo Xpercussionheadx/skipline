@@ -1,0 +1,1181 @@
+import { SkipAudioEngine } from './audio';
+import { GameState, HudSnapshot, MissReason, SkipQuality } from './types';
+
+const BEST_SCORE_KEY = 'skipline_best_score';
+const TUTORIAL_DONE_KEY = 'skipline_tutorial_done';
+
+interface Ripple {
+  active: boolean;
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  speed: number;
+  color: string;
+  lineWidth: number;
+}
+
+interface Droplet {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  alpha: number;
+  life: number;
+  maxLife: number;
+  isBubble: boolean;
+  color: string;
+}
+
+interface FloatingLabel {
+  active: boolean;
+  x: number;
+  y: number;
+  text: string;
+  subtext: string;
+  alpha: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  color: string;
+}
+
+interface TrailPoint {
+  x: number;
+  y: number;
+  alpha: number;
+}
+
+interface Star {
+  xRatio: number;
+  yRatio: number;
+  size: number;
+  baseAlpha: number;
+  phase: number;
+  speed: number;
+}
+
+export class SkiplineEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private audio: SkipAudioEngine;
+  private onHudChange: (snapshot: HudSnapshot) => void;
+
+  private width = 800;
+  private height = 600;
+  private dpr = 1;
+  private rafId: number | null = null;
+  private lastTimestamp = 0;
+
+  private state: GameState = 'TITLE_MENU';
+  private reducedMotion = false;
+
+  // Persistent stats
+  private score = 0;
+  private bestScore = 0;
+  private isNewBest = false;
+  private perfectCount = 0;
+  private streakPerfect = 0;
+  private lastQuality: SkipQuality | null = null;
+  private missReason: MissReason = '';
+  private tutorialDone = false;
+
+  // Camera & world
+  private cameraX = 0;
+  private targetCameraX = 0;
+  private ambientTime = 0;
+  private hitstopTimer = 0;
+  private shakeTimer = 0;
+  private shakeMagnitude = 0;
+
+  // Stone & current arc
+  private launchX = 0;
+  private launchY = 0;
+  private targetX = 0;
+  private targetY = 0;
+  private arcHeight = 110;
+  private arcDuration = 1.05;
+  private arcElapsed = 0;
+  private stoneX = 0;
+  private stoneY = 0;
+  private stoneRotation = 0;
+  private stoneScaleX = 1;
+  private stoneScaleY = 1;
+  private stoneSquashTimer = 0;
+
+  // Sinking phase before GAME_OVER modal appears
+  private sinking = false;
+  private sinkTimer = 0;
+  private sinkDuration = 0.56;
+  private sinkVy = 0;
+  private sinkStartY = 0;
+
+  // Ambient title-screen demo stone
+  private demoLaunchX = 0;
+  private demoTargetX = 240;
+  private demoY = 0;
+  private demoElapsed = 0;
+  private demoDuration = 1.15;
+
+  // Pooled visual effects
+  private ripples: Ripple[] = [];
+  private droplets: Droplet[] = [];
+  private labels: FloatingLabel[] = [];
+  private trail: TrailPoint[] = [];
+  private stars: Star[] = [];
+
+  private lastTutorialSweetSpot = false;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    audio: SkipAudioEngine,
+    onHudChange: (snapshot: HudSnapshot) => void
+  ) {
+    this.canvas = canvas;
+    const context = canvas.getContext('2d', { alpha: false });
+    if (!context) {
+      throw new Error('Could not acquire 2D canvas context');
+    }
+    this.ctx = context;
+    this.audio = audio;
+    this.onHudChange = onHudChange;
+
+    this.loadPersistence();
+    this.initPools();
+    this.initStars();
+    this.checkReducedMotion();
+    this.resize();
+    this.resetDemoArc();
+    this.emitHud();
+  }
+
+  private loadPersistence(): void {
+    try {
+      const savedBest = Number(localStorage.getItem(BEST_SCORE_KEY) || '0');
+      this.bestScore = Number.isFinite(savedBest) && savedBest > 0 ? Math.floor(savedBest) : 0;
+      this.tutorialDone = localStorage.getItem(TUTORIAL_DONE_KEY) === 'true';
+    } catch {
+      this.bestScore = 0;
+      this.tutorialDone = false;
+    }
+  }
+
+  private saveBestScore(value: number): void {
+    try {
+      localStorage.setItem(BEST_SCORE_KEY, String(value));
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  private saveTutorialDone(): void {
+    this.tutorialDone = true;
+    try {
+      localStorage.setItem(TUTORIAL_DONE_KEY, 'true');
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  private initPools(): void {
+    for (let i = 0; i < 42; i++) {
+      this.ripples.push({
+        active: false,
+        x: 0,
+        y: 0,
+        radius: 0,
+        maxRadius: 100,
+        alpha: 0,
+        speed: 80,
+        color: '#5eead4',
+        lineWidth: 2,
+      });
+    }
+    for (let i = 0; i < 90; i++) {
+      this.droplets.push({
+        active: false,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        size: 2,
+        alpha: 0,
+        life: 0,
+        maxLife: 0.5,
+        isBubble: false,
+        color: '#a5f3fc',
+      });
+    }
+    for (let i = 0; i < 8; i++) {
+      this.labels.push({
+        active: false,
+        x: 0,
+        y: 0,
+        text: '',
+        subtext: '',
+        alpha: 0,
+        vy: -30,
+        life: 0,
+        maxLife: 0.8,
+        color: '#fcd34d',
+      });
+    }
+  }
+
+  private initStars(): void {
+    this.stars = [];
+    for (let i = 0; i < 56; i++) {
+      this.stars.push({
+        xRatio: (Math.sin(i * 127.1) * 43758.5453) % 1 < 0 ? Math.abs((Math.sin(i * 127.1) * 43758.5453) % 1) : ((Math.sin(i * 127.1) * 43758.5453) % 1),
+        yRatio: Math.abs((Math.sin(i * 311.7) * 29431.173) % 1) * 0.44 + 0.03,
+        size: (i % 5 === 0 ? 1.8 : i % 2 === 0 ? 1.25 : 0.85),
+        baseAlpha: 0.25 + (i % 4) * 0.16,
+        phase: i * 1.13,
+        speed: 0.8 + (i % 5) * 0.35,
+      });
+    }
+  }
+
+  public setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced;
+  }
+
+  private checkReducedMotion(): void {
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+  }
+
+  public resize(): void {
+    const parent = this.canvas.parentElement;
+    const w = parent ? parent.clientWidth : window.innerWidth;
+    const h = parent ? parent.clientHeight : window.innerHeight;
+    this.width = Math.max(320, w);
+    this.height = Math.max(420, h);
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    this.canvas.width = Math.floor(this.width * this.dpr);
+    this.canvas.height = Math.floor(this.height * this.dpr);
+    this.canvas.style.width = `${this.width}px`;
+    this.canvas.style.height = `${this.height}px`;
+  }
+
+  private getWaterLineY(): number {
+    return this.height < 640 ? this.height * 0.58 : this.height * 0.60;
+  }
+
+  private getHopSpan(): number {
+    // Keep hop distance balanced across narrow portrait phones and wide desktop monitors
+    return Math.min(Math.max(this.width * 0.43, 155), 340);
+  }
+
+  private getTargetRadius(): number {
+    return Math.min(Math.max(this.width * 0.042, 23), 30);
+  }
+
+  private getTimingWindows(skipIndex: number): { good: number; perfect: number } {
+    // Slightly gentler on the first 2 skips of a first-time tutorial
+    if (!this.tutorialDone && skipIndex < 2) {
+      return { good: 0.21, perfect: 0.072 };
+    }
+    const good = Math.max(0.095, 0.165 - skipIndex * 0.0018);
+    const perfect = Math.max(0.038, 0.060 - skipIndex * 0.00055);
+    return { good, perfect };
+  }
+
+  private computeArcDuration(skipIndex: number): number {
+    if (!this.tutorialDone && skipIndex === 0) {
+      return 1.24;
+    }
+    // Smooth asymptotic speed ramp
+    const base = 0.54 + 0.54 * Math.exp(-skipIndex * 0.044);
+    // Subtle rhythmic cadence variations after skip 4 so consecutive skips feel alive
+    if (skipIndex >= 4) {
+      const pattern = skipIndex % 5;
+      if (pattern === 2) return base * 0.90;
+      if (pattern === 4) return base * 1.07;
+    }
+    return base;
+  }
+
+  private computeArcHeight(skipIndex: number, duration: number): number {
+    const baseH = Math.min(Math.max(this.height * 0.17, 76), 138);
+    const ratio = duration / 1.05;
+    const bounceScale = Math.max(0.68, Math.min(1.16, ratio));
+    return baseH * bounceScale * (skipIndex === 0 ? 1.05 : 1);
+  }
+
+  public start(): void {
+    if (this.rafId !== null) return;
+    this.lastTimestamp = performance.now();
+    const loop = (now: number) => {
+      const rawDt = (now - this.lastTimestamp) / 1000;
+      this.lastTimestamp = now;
+      const dt = Math.min(Math.max(rawDt, 0), 0.05);
+      this.update(dt);
+      this.render();
+      this.rafId = requestAnimationFrame(loop);
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  public destroy(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  public startRun(): void {
+    this.audio.unlock();
+    this.audio.playStart();
+
+    this.state = 'PLAYING';
+    this.score = 0;
+    this.isNewBest = false;
+    this.perfectCount = 0;
+    this.streakPerfect = 0;
+    this.lastQuality = null;
+    this.missReason = '';
+    this.sinking = false;
+    this.sinkTimer = 0;
+    this.hitstopTimer = 0;
+    this.shakeTimer = 0;
+    this.trail = [];
+    this.clearEffects();
+
+    const waterY = this.getWaterLineY();
+    const hopSpan = this.getHopSpan();
+    // Place launch on the left side of screen and target nicely right-of-center
+    this.cameraX = 0;
+    this.targetCameraX = 0;
+    this.launchX = this.width * 0.5 - hopSpan * 0.52;
+    this.launchY = waterY + 26;
+    this.targetX = this.launchX + hopSpan;
+    this.targetY = waterY + 34;
+
+    this.arcDuration = this.computeArcDuration(0);
+    this.arcHeight = this.computeArcHeight(0, this.arcDuration);
+    this.arcElapsed = 0;
+    this.stoneX = this.launchX;
+    this.stoneY = this.launchY;
+    this.stoneRotation = -0.18;
+    this.stoneScaleX = 1;
+    this.stoneScaleY = 1;
+    this.lastTutorialSweetSpot = false;
+
+    // Gentle launch ripple at start point
+    this.spawnRipple(this.launchX, this.launchY, '#7dd3fc', 42, 1.5);
+    this.emitHud();
+  }
+
+  public togglePause(): void {
+    if (this.state === 'PLAYING' && !this.sinking) {
+      this.state = 'PAUSED';
+      this.emitHud();
+    } else if (this.state === 'PAUSED') {
+      this.state = 'PLAYING';
+      this.lastTimestamp = performance.now();
+      this.emitHud();
+    }
+  }
+
+  public returnToTitle(): void {
+    this.state = 'TITLE_MENU';
+    this.sinking = false;
+    this.trail = [];
+    this.clearEffects();
+    this.resetDemoArc();
+    this.emitHud();
+  }
+
+  public handlePrimaryAction(): void {
+    this.audio.unlock();
+
+    if (this.state === 'TITLE_MENU' || this.state === 'GAME_OVER') {
+      this.startRun();
+      return;
+    }
+
+    if (this.state === 'PAUSED') {
+      this.togglePause();
+      return;
+    }
+
+    if (this.state !== 'PLAYING' || this.sinking) {
+      return;
+    }
+
+    // Prevent accidental double-tap within 120ms of launching a skip
+    if (this.arcElapsed < 0.12) {
+      return;
+    }
+
+    const delta = this.arcElapsed - this.arcDuration;
+    const absDelta = Math.abs(delta);
+    const windows = this.getTimingWindows(this.score);
+
+    if (absDelta <= windows.good) {
+      const isPerfect = absDelta <= windows.perfect;
+      this.executeSkip(isPerfect);
+    } else {
+      // Tapped too early while stone is still high in the air
+      this.triggerSink('Too early');
+    }
+  }
+
+  private executeSkip(isPerfect: boolean): void {
+    this.score += 1;
+    if (this.score > this.bestScore) {
+      this.bestScore = this.score;
+      this.isNewBest = true;
+      this.saveBestScore(this.bestScore);
+    }
+
+    if (isPerfect) {
+      this.perfectCount += 1;
+      this.streakPerfect += 1;
+      this.lastQuality = 'perfect';
+    } else {
+      this.streakPerfect = 0;
+      this.lastQuality = 'good';
+    }
+
+    if (!this.tutorialDone && this.score >= 2) {
+      this.saveTutorialDone();
+    }
+
+    // Audio & tactile micro-impact
+    this.audio.playSkip(this.score, isPerfect);
+
+    if (!this.reducedMotion) {
+      this.hitstopTimer = isPerfect ? 0.042 : 0.026;
+      if (isPerfect) {
+        this.shakeTimer = 0.14;
+        this.shakeMagnitude = 2.6;
+      }
+    }
+
+    // Visual splash at target impact point
+    const impactX = this.targetX;
+    const impactY = this.targetY;
+
+    if (isPerfect) {
+      this.spawnRipple(impactX, impactY, '#fcd34d', 98, 2.4);
+      this.spawnRipple(impactX, impactY, '#5eead4', 64, 1.8);
+      this.spawnSplashDroplets(impactX, impactY, 16, true);
+      const labelText = this.streakPerfect >= 3 ? `PERFECT ×${this.streakPerfect}` : 'PERFECT';
+      this.spawnLabel(impactX, impactY - 28, labelText, '#fcd34d');
+    } else {
+      this.spawnRipple(impactX, impactY, '#5eead4', 76, 2.0);
+      this.spawnRipple(impactX, impactY, '#bae6fd', 46, 1.3);
+      this.spawnSplashDroplets(impactX, impactY, 10, false);
+    }
+
+    // Squash stone momentarily on bounce
+    this.stoneScaleX = 1.35;
+    this.stoneScaleY = 0.65;
+    this.stoneSquashTimer = 0.14;
+
+    // Advance to next arc
+    const waterY = this.getWaterLineY();
+    const hopSpan = this.getHopSpan() * (0.94 + Math.random() * 0.12);
+    this.launchX = impactX;
+    this.launchY = impactY;
+    this.targetX = impactX + hopSpan;
+    // Slight organic drift on the lake plane
+    this.targetY = waterY + 22 + Math.sin(this.score * 1.7) * 12 + 10;
+
+    // Smooth camera pan so upcoming midpoint sits cleanly centered
+    this.targetCameraX = (this.launchX + this.targetX) * 0.5 - this.width * 0.5;
+
+    this.arcDuration = this.computeArcDuration(this.score);
+    this.arcHeight = this.computeArcHeight(this.score, this.arcDuration);
+    this.arcElapsed = 0;
+    this.lastTutorialSweetSpot = false;
+
+    this.emitHud();
+  }
+
+  private triggerSink(reason: MissReason): void {
+    if (this.sinking) return;
+    this.sinking = true;
+    this.sinkTimer = 0;
+    this.missReason = reason;
+    this.streakPerfect = 0;
+    this.sinkStartY = this.stoneY;
+    this.sinkVy = reason === 'Too early' ? 280 : 120;
+
+    this.audio.playSink();
+
+    if (!this.reducedMotion) {
+      this.hitstopTimer = 0.045;
+      this.shakeTimer = 0.24;
+      this.shakeMagnitude = 5.0;
+    }
+
+    // Heavy plunge splash
+    const splashX = this.stoneX;
+    const splashY = Math.max(this.stoneY, this.targetY);
+    this.spawnRipple(splashX, splashY, '#fb7185', 70, 2.2);
+    this.spawnRipple(splashX, splashY, '#94a3b8', 48, 1.5);
+    this.spawnSplashDroplets(splashX, splashY, 14, false, '#cbd5e1');
+    this.spawnSinkBubbles(splashX, splashY + 8);
+    this.spawnLabel(splashX, splashY - 26, reason, '#fda4af');
+
+    this.emitHud();
+  }
+
+  private resetDemoArc(): void {
+    const waterY = this.getWaterLineY();
+    const hopSpan = this.getHopSpan();
+    this.demoLaunchX = this.cameraX + this.width * 0.24;
+    this.demoTargetX = this.demoLaunchX + hopSpan;
+    this.demoY = waterY + 36;
+    this.demoElapsed = 0;
+    this.demoDuration = 1.15;
+  }
+
+  private clearEffects(): void {
+    for (const r of this.ripples) r.active = false;
+    for (const d of this.droplets) d.active = false;
+    for (const l of this.labels) l.active = false;
+  }
+
+  private spawnRipple(
+    x: number,
+    y: number,
+    color: string,
+    maxRadius: number,
+    lineWidth: number
+  ): void {
+    const slot = this.ripples.find((r) => !r.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.x = x;
+    slot.y = y;
+    slot.radius = 6;
+    slot.maxRadius = maxRadius;
+    slot.alpha = 0.9;
+    slot.speed = maxRadius * 1.15;
+    slot.color = color;
+    slot.lineWidth = lineWidth;
+  }
+
+  private spawnSplashDroplets(
+    x: number,
+    y: number,
+    count: number,
+    isPerfect: boolean,
+    overrideColor?: string
+  ): void {
+    let spawned = 0;
+    for (const d of this.droplets) {
+      if (d.active) continue;
+      const angle = -Math.PI * (0.18 + Math.random() * 0.64);
+      const speed = (isPerfect ? 150 : 105) + Math.random() * 120;
+      d.active = true;
+      d.x = x + (Math.random() - 0.5) * 10;
+      d.y = y;
+      d.vx = Math.cos(angle) * speed * 0.65;
+      d.vy = Math.sin(angle) * speed;
+      d.size = isPerfect ? 2.2 + Math.random() * 2.2 : 1.8 + Math.random() * 1.8;
+      d.alpha = 0.95;
+      d.life = 0;
+      d.maxLife = 0.38 + Math.random() * 0.24;
+      d.isBubble = false;
+      d.color = overrideColor || (isPerfect && spawned % 2 === 0 ? '#fde68a' : '#a5f3fc');
+      spawned++;
+      if (spawned >= count) break;
+    }
+  }
+
+  private spawnSinkBubbles(x: number, y: number): void {
+    let spawned = 0;
+    for (const d of this.droplets) {
+      if (d.active) continue;
+      d.active = true;
+      d.x = x + (Math.random() - 0.5) * 18;
+      d.y = y + Math.random() * 16;
+      d.vx = (Math.random() - 0.5) * 14;
+      d.vy = -(28 + Math.random() * 26);
+      d.size = 2.2 + Math.random() * 2.5;
+      d.alpha = 0.78;
+      d.life = 0;
+      d.maxLife = 0.55 + Math.random() * 0.25;
+      d.isBubble = true;
+      d.color = '#93c5fd';
+      spawned++;
+      if (spawned >= 8) break;
+    }
+  }
+
+  private spawnLabel(x: number, y: number, text: string, color: string): void {
+    const slot = this.labels.find((l) => !l.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.x = x;
+    slot.y = y;
+    slot.text = text;
+    slot.subtext = '';
+    slot.alpha = 1;
+    slot.vy = -34;
+    slot.life = 0;
+    slot.maxLife = 0.72;
+    slot.color = color;
+  }
+
+  private update(dt: number): void {
+    if (this.state === 'PAUSED') {
+      return;
+    }
+
+    this.ambientTime += dt;
+
+    // Hitstop freeze for tactile impact weight
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      return;
+    }
+
+    // Decay camera shake
+    if (this.shakeTimer > 0) {
+      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+    }
+
+    // Smooth camera pan
+    if (this.state === 'PLAYING' || this.state === 'GAME_OVER') {
+      const camLerp = 1 - Math.exp(-6.5 * dt);
+      this.cameraX += (this.targetCameraX - this.cameraX) * camLerp;
+    } else if (this.state === 'TITLE_MENU') {
+      // Gentle scenic pan on the moonlit lake
+      if (!this.reducedMotion) {
+        this.cameraX += 26 * dt;
+      }
+      this.updateTitleDemo(dt);
+    }
+
+    // Update active gameplay arc
+    if (this.state === 'PLAYING') {
+      if (this.sinking) {
+        this.updateSinking(dt);
+      } else {
+        this.updateActiveArc(dt);
+      }
+    }
+
+    // Stone squash/stretch recovery
+    if (this.stoneSquashTimer > 0) {
+      this.stoneSquashTimer = Math.max(0, this.stoneSquashTimer - dt);
+      const t = 1 - this.stoneSquashTimer / 0.14;
+      this.stoneScaleX = 1.35 + (1 - 1.35) * t;
+      this.stoneScaleY = 0.65 + (1 - 0.65) * t;
+    }
+
+    this.updateEffects(dt);
+  }
+
+  private updateTitleDemo(dt: number): void {
+    this.demoElapsed += dt;
+    if (this.demoElapsed >= this.demoDuration) {
+      this.spawnRipple(this.demoTargetX, this.demoY, '#5eead4', 66, 1.6);
+      this.spawnSplashDroplets(this.demoTargetX, this.demoY, 6, false);
+      const hopSpan = this.getHopSpan();
+      this.demoLaunchX = this.demoTargetX;
+      this.demoTargetX = this.demoLaunchX + hopSpan;
+      this.demoElapsed = 0;
+      if (this.demoLaunchX - this.cameraX > this.width * 0.9) {
+        this.demoLaunchX = this.cameraX + this.width * 0.18;
+        this.demoTargetX = this.demoLaunchX + hopSpan;
+      }
+    }
+  }
+
+  private updateActiveArc(dt: number): void {
+    this.arcElapsed += dt;
+    const windows = this.getTimingWindows(this.score);
+
+    // Check late miss window expiration
+    if (this.arcElapsed > this.arcDuration + windows.good) {
+      this.triggerSink('Too late');
+      return;
+    }
+
+    const rawT = this.arcElapsed / this.arcDuration;
+    const t = Math.min(rawT, 1.0);
+
+    // Parabolic flight from launch to target
+    this.stoneX = this.launchX + (this.targetX - this.launchX) * t;
+    const baseLinearY = this.launchY + (this.targetY - this.launchY) * t;
+    const parabola = 4 * this.arcHeight * t * (1 - t);
+    this.stoneY = baseLinearY - parabola;
+
+    // If inside late grace window (> 1.0), stone skims slightly into the surface
+    if (rawT > 1.0) {
+      const overshoot = rawT - 1.0;
+      this.stoneX += overshoot * 65;
+      this.stoneY = this.targetY + overshoot * 28;
+    }
+
+    if (!this.reducedMotion) {
+      this.stoneRotation += dt * 7.5;
+    }
+
+    // Record short luminous flight trail
+    this.trail.push({ x: this.stoneX, y: this.stoneY, alpha: 0.55 });
+    if (this.trail.length > 16) {
+      this.trail.shift();
+    }
+
+    // Notify React HUD when entering/leaving tutorial sweet spot
+    if (!this.tutorialDone && this.score < 2) {
+      const inSweetSpot = Math.abs(this.arcElapsed - this.arcDuration) <= windows.good;
+      if (inSweetSpot !== this.lastTutorialSweetSpot) {
+        this.lastTutorialSweetSpot = inSweetSpot;
+        this.emitHud();
+      }
+    }
+  }
+
+  private updateSinking(dt: number): void {
+    this.sinkTimer += dt;
+    // Stone settles down into dark water
+    this.stoneX += 38 * dt;
+    this.sinkVy += 340 * dt;
+    this.stoneY += this.sinkVy * dt * 0.35;
+    this.stoneRotation += 2.2 * dt;
+
+    if (this.sinkTimer >= this.sinkDuration) {
+      this.sinking = false;
+      this.state = 'GAME_OVER';
+      this.emitHud();
+    }
+  }
+
+  private updateEffects(dt: number): void {
+    for (const r of this.ripples) {
+      if (!r.active) continue;
+      r.radius += r.speed * dt;
+      const lifeRatio = r.radius / r.maxRadius;
+      r.alpha = Math.max(0, 1 - lifeRatio);
+      if (r.radius >= r.maxRadius) {
+        r.active = false;
+      }
+    }
+
+    for (const d of this.droplets) {
+      if (!d.active) continue;
+      d.life += dt;
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      if (!d.isBubble) {
+        d.vy += 420 * dt;
+      }
+      d.alpha = Math.max(0, 1 - d.life / d.maxLife);
+      if (d.life >= d.maxLife) {
+        d.active = false;
+      }
+    }
+
+    for (const l of this.labels) {
+      if (!l.active) continue;
+      l.life += dt;
+      l.y += l.vy * dt;
+      l.vy *= 0.94;
+      l.alpha = Math.max(0, 1 - Math.pow(l.life / l.maxLife, 1.4));
+      if (l.life >= l.maxLife) {
+        l.active = false;
+      }
+    }
+
+    for (let i = this.trail.length - 1; i >= 0; i--) {
+      this.trail[i].alpha -= dt * 2.4;
+      if (this.trail[i].alpha <= 0) {
+        this.trail.splice(i, 1);
+      }
+    }
+  }
+
+  private render(): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.scale(this.dpr, this.dpr);
+
+    // Camera shake offset
+    let shakeX = 0;
+    let shakeY = 0;
+    if (this.shakeTimer > 0 && !this.reducedMotion) {
+      const decay = this.shakeTimer / 0.24;
+      shakeX = (Math.random() - 0.5) * 2 * this.shakeMagnitude * decay;
+      shakeY = (Math.random() - 0.5) * 2 * this.shakeMagnitude * decay;
+    }
+
+    const waterY = this.getWaterLineY();
+
+    // 1. Moonlit Sky Gradient
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, waterY);
+    skyGrad.addColorStop(0, '#050b15');
+    skyGrad.addColorStop(0.55, '#0b182d');
+    skyGrad.addColorStop(1, '#152b48');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, this.width, waterY + 2);
+
+    // 2. Stars
+    for (const star of this.stars) {
+      const twinkle = this.reducedMotion
+        ? 1
+        : 0.72 + 0.28 * Math.sin(this.ambientTime * star.speed + star.phase);
+      const sx = ((star.xRatio * this.width - this.cameraX * 0.03) % this.width + this.width) % this.width;
+      const sy = star.yRatio * this.height;
+      if (sy > waterY - 24) continue;
+      ctx.fillStyle = `rgba(226, 238, 255, ${(star.baseAlpha * twinkle).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, star.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Full Moon & Halo
+    const moonX = this.width * 0.76 - ((this.cameraX * 0.015) % 80);
+    const moonY = Math.max(78, waterY * 0.28);
+    const moonRadius = Math.min(Math.max(this.width * 0.045, 22), 34);
+
+    const haloGrad = ctx.createRadialGradient(moonX, moonY, moonRadius * 0.6, moonX, moonY, moonRadius * 4.5);
+    haloGrad.addColorStop(0, 'rgba(203, 229, 255, 0.28)');
+    haloGrad.addColorStop(0.45, 'rgba(125, 211, 252, 0.07)');
+    haloGrad.addColorStop(1, 'rgba(11, 24, 45, 0)');
+    ctx.fillStyle = haloGrad;
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, moonRadius * 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#eef6ff';
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, moonRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle moon craters
+    ctx.fillStyle = 'rgba(148, 178, 212, 0.16)';
+    ctx.beginPath();
+    ctx.arc(moonX - moonRadius * 0.26, moonY - moonRadius * 0.14, moonRadius * 0.24, 0, Math.PI * 2);
+    ctx.arc(moonX + moonRadius * 0.3, moonY + moonRadius * 0.22, moonRadius * 0.16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 4. Distant Parallax Mountain & Pine Shoreline
+    this.renderShoreline(ctx, waterY);
+
+    // 5. Moonlit Lake Surface
+    const lakeGrad = ctx.createLinearGradient(0, waterY, 0, this.height);
+    lakeGrad.addColorStop(0, '#0f233b');
+    lakeGrad.addColorStop(0.28, '#091729');
+    lakeGrad.addColorStop(1, '#040a14');
+    ctx.fillStyle = lakeGrad;
+    ctx.fillRect(0, waterY, this.width, this.height - waterY);
+
+    // Crisp horizon glint
+    ctx.strokeStyle = 'rgba(165, 220, 255, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, waterY);
+    ctx.lineTo(this.width, waterY);
+    ctx.stroke();
+
+    // Moon reflection shimmer column on water
+    const shimmerCount = 15;
+    for (let i = 0; i < shimmerCount; i++) {
+      const progress = i / shimmerCount;
+      const ry = waterY + 8 + Math.pow(progress, 1.35) * (this.height - waterY - 18);
+      const sway = this.reducedMotion ? 0 : Math.sin(this.ambientTime * 1.9 + i * 1.1) * (4 + progress * 10);
+      const bandWidth = moonRadius * (1.5 - progress * 0.55) + Math.sin(i * 2.1) * 8;
+      const alpha = (0.16 - progress * 0.12) * (this.reducedMotion ? 1 : 0.75 + 0.25 * Math.sin(this.ambientTime * 2.4 + i));
+      ctx.fillStyle = `rgba(214, 236, 255, ${Math.max(0.02, alpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.roundRect(moonX - bandWidth * 0.5 + sway, ry, bandWidth, 2 + progress * 1.5, 2);
+      ctx.fill();
+    }
+
+    // Subtle ambient horizontal water lines scrolling with camera
+    ctx.strokeStyle = 'rgba(148, 197, 235, 0.06)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 8; i++) {
+      const wy = waterY + 22 + i * ((this.height - waterY - 30) / 8);
+      const wx = ((((i * 193) - this.cameraX * (0.45 + i * 0.06)) % (this.width + 180)) + this.width + 180) % (this.width + 180) - 90;
+      ctx.beginPath();
+      ctx.moveTo(wx, wy);
+      ctx.lineTo(wx + 70 + (i % 3) * 30, wy);
+      ctx.stroke();
+    }
+
+    // Apply camera transform + shake for world-space gameplay objects
+    ctx.save();
+    ctx.translate(-this.cameraX + shakeX, shakeY);
+
+    // 6. Active Target Ripple & Shrinking Timing Ring (during PLAYING)
+    if (this.state === 'PLAYING' && !this.sinking) {
+      this.renderTargetAndTimingRing(ctx);
+    }
+
+    // 7. Expanding Splash Ripples
+    for (const r of this.ripples) {
+      if (!r.active) continue;
+      ctx.strokeStyle = r.color;
+      ctx.globalAlpha = r.alpha * 0.75;
+      ctx.lineWidth = r.lineWidth;
+      ctx.beginPath();
+      ctx.ellipse(r.x, r.y, r.radius, r.radius * 0.44, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // 8. Title Screen Ambient Stone
+    if (this.state === 'TITLE_MENU') {
+      const t = this.demoElapsed / this.demoDuration;
+      const dx = this.demoLaunchX + (this.demoTargetX - this.demoLaunchX) * t;
+      const dy = this.demoY - 4 * 82 * t * (1 - t);
+      this.renderStoneShadow(ctx, dx, this.demoY, dy);
+      this.renderStone(ctx, dx, dy, t * Math.PI * 2.5, 1, 1, 0.88);
+    }
+
+    // 9. Gameplay Stone, Trail, & Shadow
+    if (this.state === 'PLAYING' || (this.state === 'GAME_OVER' && this.missReason !== '')) {
+      // Motion trail
+      if (this.trail.length > 1 && !this.sinking) {
+        for (let i = 0; i < this.trail.length - 1; i++) {
+          const p = this.trail[i];
+          const next = this.trail[i + 1];
+          ctx.strokeStyle = `rgba(94, 234, 212, ${(p.alpha * 0.35).toFixed(3)})`;
+          ctx.lineWidth = 1.5 + (i / this.trail.length) * 2.5;
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(next.x, next.y);
+          ctx.stroke();
+        }
+      }
+
+      if (this.sinking || this.state === 'GAME_OVER') {
+        // Clip stone behind water surface fade when sinking
+        const sinkAlpha = Math.max(0, 1 - this.sinkTimer / this.sinkDuration);
+        this.renderStone(ctx, this.stoneX, this.stoneY, this.stoneRotation, 1, 1, sinkAlpha * 0.75);
+      } else {
+        const shadowY = this.launchY + (this.targetY - this.launchY) * Math.min(1, this.arcElapsed / this.arcDuration);
+        this.renderStoneShadow(ctx, this.stoneX, shadowY, this.stoneY);
+        this.renderStone(
+          ctx,
+          this.stoneX,
+          this.stoneY,
+          this.stoneRotation,
+          this.stoneScaleX,
+          this.stoneScaleY,
+          1
+        );
+      }
+    }
+
+    // 10. Water Droplets & Sink Bubbles
+    for (const d of this.droplets) {
+      if (!d.active) continue;
+      ctx.globalAlpha = d.alpha;
+      if (d.isBubble) {
+        ctx.strokeStyle = d.color;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.size, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = d.color;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // 11. Floating Feedback Labels ("PERFECT", "Too early", "Too late")
+    for (const l of this.labels) {
+      if (!l.active) continue;
+      ctx.globalAlpha = l.alpha;
+      ctx.font = '600 14px "Outfit", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = l.color;
+      ctx.fillText(l.text, l.x, l.y);
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  private renderShoreline(ctx: CanvasRenderingContext2D, waterY: number): void {
+    // Distant mountain ridge (slow parallax)
+    const ridgeOffset = -(this.cameraX * 0.08) % 600;
+    ctx.fillStyle = '#0c1c33';
+    ctx.beginPath();
+    ctx.moveTo(0, waterY);
+    for (let x = -600; x <= this.width + 600; x += 75) {
+      const wx = x + ridgeOffset;
+      const peak =
+        Math.sin((x - ridgeOffset) * 0.008) * 18 +
+        Math.cos((x - ridgeOffset) * 0.021) * 11 +
+        26;
+      ctx.lineTo(wx, waterY - Math.max(8, peak));
+    }
+    ctx.lineTo(this.width, waterY);
+    ctx.closePath();
+    ctx.fill();
+
+    // Closer pine tree treeline silhouette
+    const treeSpan = 420;
+    const treeShift = -(this.cameraX * 0.16);
+    const startTile = Math.floor(-treeShift / treeSpan) - 1;
+    const endTile = startTile + Math.ceil(this.width / treeSpan) + 3;
+
+    ctx.fillStyle = '#071222';
+    ctx.beginPath();
+    ctx.moveTo(0, waterY + 1);
+    for (let tile = startTile; tile <= endTile; tile++) {
+      const baseX = tile * treeSpan + treeShift;
+      for (let i = 0; i < 14; i++) {
+        const tx = baseX + i * 30;
+        const h = 10 + ((Math.abs(Math.sin(tile * 17 + i * 3.7)) * 22) | 0);
+        ctx.lineTo(tx, waterY - 2);
+        ctx.lineTo(tx + 9, waterY - h);
+        ctx.lineTo(tx + 18, waterY - 2);
+      }
+    }
+    ctx.lineTo(this.width, waterY + 1);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  private renderTargetAndTimingRing(ctx: CanvasRenderingContext2D): void {
+    const targetRadius = this.getTargetRadius();
+    const progress = this.arcElapsed / this.arcDuration;
+    const windows = this.getTimingWindows(this.score);
+    const inSweetSpot = Math.abs(this.arcElapsed - this.arcDuration) <= windows.good;
+    const inPerfectSpot = Math.abs(this.arcElapsed - this.arcDuration) <= windows.perfect;
+
+    // Glowing target pool on water
+    const glowGrad = ctx.createRadialGradient(
+      this.targetX,
+      this.targetY,
+      2,
+      this.targetX,
+      this.targetY,
+      targetRadius * 1.9
+    );
+    glowGrad.addColorStop(0, inSweetSpot ? 'rgba(252, 211, 77, 0.34)' : 'rgba(94, 234, 212, 0.28)');
+    glowGrad.addColorStop(0.55, 'rgba(94, 234, 212, 0.08)');
+    glowGrad.addColorStop(1, 'rgba(94, 234, 212, 0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.ellipse(this.targetX, this.targetY, targetRadius * 1.9, targetRadius * 1.9 * 0.45, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Inner stationary target ripple ring
+    ctx.strokeStyle = inPerfectSpot
+      ? '#fcd34d'
+      : inSweetSpot
+        ? '#5eead4'
+        : 'rgba(165, 243, 252, 0.78)';
+    ctx.lineWidth = inSweetSpot ? 2.8 : 2.0;
+    ctx.beginPath();
+    ctx.ellipse(this.targetX, this.targetY, targetRadius, targetRadius * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Center water bead
+    ctx.fillStyle = inPerfectSpot ? '#fde68a' : '#5eead4';
+    ctx.beginPath();
+    ctx.ellipse(this.targetX, this.targetY, 4.5, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Shrinking timing ring: starts at 3.3x targetRadius at t=0 and converges onto targetRadius at t=1.0
+    const ringScale = Math.max(0.62, 3.3 - progress * 2.3);
+    const ringRadius = targetRadius * ringScale;
+    const ringAlpha = Math.min(1, 0.35 + progress * 0.7);
+
+    ctx.save();
+    ctx.globalAlpha = ringAlpha;
+    ctx.strokeStyle = inPerfectSpot
+      ? '#fcd34d'
+      : inSweetSpot
+        ? '#5eead4'
+        : 'rgba(224, 242, 254, 0.82)';
+    ctx.lineWidth = inSweetSpot ? 2.6 : 1.75;
+    ctx.beginPath();
+    ctx.ellipse(this.targetX, this.targetY, ringRadius, ringRadius * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private renderStoneShadow(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    waterSurfaceY: number,
+    stoneY: number
+  ): void {
+    const heightAbove = Math.max(0, waterSurfaceY - stoneY);
+    const proximity = Math.max(0.25, 1 - heightAbove / 140);
+    ctx.fillStyle = `rgba(3, 8, 16, ${(0.45 * proximity).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(x, waterSurfaceY + 2, 10 * proximity + 3, 4 * proximity + 1.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  private renderStone(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    rotation: number,
+    scaleX: number,
+    scaleY: number,
+    alpha: number
+  ): void {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y);
+    ctx.rotate(rotation);
+    ctx.scale(scaleX, scaleY);
+
+    // Smooth flat river stone silhouette
+    ctx.fillStyle = '#94a3b8';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 12.5, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Underside shadow
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.ellipse(0, 1.5, 11.2, 3.2, 0, 0, Math.PI);
+    ctx.fill();
+
+    // Moonlight specular gleam on top edge
+    ctx.fillStyle = '#f1f5f9';
+    ctx.beginPath();
+    ctx.ellipse(-2.5, -2.0, 6.2, 1.7, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  private emitHud(): void {
+    const windows = this.getTimingWindows(this.score);
+    const showTutorialHint = this.state === 'PLAYING' && !this.sinking && !this.tutorialDone && this.score < 2;
+    const tutorialSweetSpot =
+      showTutorialHint && Math.abs(this.arcElapsed - this.arcDuration) <= windows.good;
+
+    this.onHudChange({
+      state: this.state,
+      score: this.score,
+      bestScore: this.bestScore,
+      perfectCount: this.perfectCount,
+      streakPerfect: this.streakPerfect,
+      showTutorialHint,
+      tutorialSweetSpot,
+      lastQuality: this.lastQuality,
+      missReason: this.missReason,
+      isNewBest: this.isNewBest,
+    });
+  }
+}

@@ -1,0 +1,416 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { TitleLockup } from './components/TitleLockup';
+import { SkipAudioEngine } from './game/audio';
+import { SkiplineEngine } from './game/engine';
+import { HudSnapshot } from './game/types';
+
+const INITIAL_HUD: HudSnapshot = {
+  state: 'TITLE_MENU',
+  score: 0,
+  bestScore: 0,
+  perfectCount: 0,
+  streakPerfect: 0,
+  showTutorialHint: false,
+  tutorialSweetSpot: false,
+  lastQuality: null,
+  missReason: '',
+  isNewBest: false,
+};
+
+function SoundIcon({ muted }: { muted: boolean }) {
+  return (
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      {muted ? (
+        <>
+          <line x1="22" y1="9" x2="16" y2="15" />
+          <line x1="16" y1="9" x2="22" y2="15" />
+        </>
+      ) : (
+        <>
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function PauseIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="6" y="4" width="4" height="16" rx="1" />
+      <rect x="14" y="4" width="4" height="16" rx="1" />
+    </svg>
+  );
+}
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<SkiplineEngine | null>(null);
+  const audioRef = useRef<SkipAudioEngine | null>(null);
+  const gameOverTimeRef = useRef<number>(0);
+
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [muted, setMuted] = useState<boolean>(() => {
+    const engine = new SkipAudioEngine();
+    audioRef.current = engine;
+    return engine.isMuted();
+  });
+
+  // Mount isolated 60fps canvas engine
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const audio = audioRef.current ?? new SkipAudioEngine();
+    audioRef.current = audio;
+
+    const engine = new SkiplineEngine(canvas, audio, (snapshot) => {
+      if (snapshot.state === 'GAME_OVER') {
+        gameOverTimeRef.current = performance.now();
+      }
+      setHud(snapshot);
+    });
+    engineRef.current = engine;
+    engine.start();
+
+    const handleResize = () => engine.resize();
+    window.addEventListener('resize', handleResize);
+
+    const mediaQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const handleMotionChange = (e: MediaQueryListEvent) => {
+      engine.setReducedMotion(e.matches);
+    };
+    mediaQuery?.addEventListener?.('change', handleMotionChange);
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      mediaQuery?.removeEventListener?.('change', handleMotionChange);
+      engine.destroy();
+      engineRef.current = null;
+    };
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const nextMuted = audio.toggleMute();
+    setMuted(nextMuted);
+  }, []);
+
+  const handleTogglePause = useCallback(() => {
+    engineRef.current?.togglePause();
+  }, []);
+
+  const triggerSkipOrStart = useCallback(() => {
+    if (hud.state === 'GAME_OVER' && performance.now() - gameOverTimeRef.current < 280) {
+      return;
+    }
+    engineRef.current?.handlePrimaryAction();
+  }, [hud.state]);
+
+  // Keyboard support: Space/Enter to start/skip/restart, M to mute, Esc/P to pause
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+
+      if (e.code === 'Space' || e.code === 'Enter') {
+        // Allow Enter/Space on explicit secondary buttons (Mute, Pause, Title) to work naturally
+        const activeTag = document.activeElement?.tagName;
+        const activeRole = document.activeElement?.getAttribute('data-action');
+        if (activeTag === 'BUTTON' && activeRole === 'secondary') {
+          return;
+        }
+        e.preventDefault();
+        triggerSkipOrStart();
+        return;
+      }
+
+      if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        handleToggleMute();
+        return;
+      }
+
+      if (e.code === 'Escape' || e.key === 'p' || e.key === 'P') {
+        if (hud.state === 'PLAYING' || hud.state === 'PAUSED') {
+          e.preventDefault();
+          handleTogglePause();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hud.state, triggerSkipOrStart, handleToggleMute, handleTogglePause]);
+
+  // Full-viewport playfield pointer handler (zero 300ms mobile click delay)
+  const handlePlayfieldPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+
+    if (hud.state === 'TITLE_MENU' || hud.state === 'PLAYING') {
+      triggerSkipOrStart();
+    }
+  };
+
+  return (
+    <main
+      className="relative w-full h-[100dvh] overflow-hidden bg-[#07111e] text-[#eef4fb]"
+      onPointerDown={handlePlayfieldPointerDown}
+    >
+      {/* Isolated 60fps Canvas Layer */}
+      <div className="absolute inset-0">
+        <canvas ref={canvasRef} className="block w-full h-full" />
+      </div>
+
+      {/* Unobtrusive Top HUD Perimeter (pointer-events-none wrapper) */}
+      <header className="pointer-events-none absolute top-0 left-0 right-0 z-20 flex items-start justify-between px-4 pt-4 sm:px-7 sm:pt-6">
+        {/* Left Status: Score & Best during play, or Best on Title */}
+        <div className="flex flex-col gap-0.5">
+          {hud.state === 'PLAYING' || hud.state === 'PAUSED' ? (
+            <>
+              <div className="flex items-baseline gap-2.5">
+                <span className="font-mono-num text-3xl sm:text-4xl font-bold leading-none tracking-tight text-white">
+                  {hud.score}
+                </span>
+                <span className="text-xs sm:text-sm font-medium text-slate-300/90">
+                  {hud.score === 1 ? 'skip' : 'skips'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <span>Best</span>
+                <span className="font-mono-num text-slate-200">{hud.bestScore}</span>
+                {hud.streakPerfect >= 2 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#fcd34d] font-medium font-mono-num">
+                      {hud.streakPerfect}× perfect
+                    </span>
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="flex items-center gap-2 text-xs sm:text-sm text-slate-300/90 pt-2">
+              {hud.bestScore > 0 ? (
+                <>
+                  <span className="text-slate-400">Best run</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="font-mono-num font-semibold text-white">{hud.bestScore}</span>
+                </>
+              ) : (
+                <span className="text-slate-400">Moonlit Lake</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Right Controls: >=44px Touch Targets */}
+        <div className="pointer-events-auto flex items-center gap-2">
+          {(hud.state === 'PLAYING' || hud.state === 'PAUSED') && (
+            <button
+              type="button"
+              data-action="secondary"
+              onClick={handleTogglePause}
+              aria-label={hud.state === 'PAUSED' ? 'Resume game' : 'Pause game'}
+              title={hud.state === 'PAUSED' ? 'Resume (Esc)' : 'Pause (Esc)'}
+              className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-400/20 bg-[#0b192c]/85 text-slate-200 transition-colors hover:border-[#5eead4]/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer"
+            >
+              <PauseIcon />
+            </button>
+          )}
+          <button
+            type="button"
+            data-action="secondary"
+            onClick={handleToggleMute}
+            aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+            aria-pressed={muted}
+            title={muted ? 'Unmute (M)' : 'Mute (M)'}
+            className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-400/20 bg-[#0b192c]/85 text-slate-200 transition-colors hover:border-[#5eead4]/50 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer"
+          >
+            <SoundIcon muted={muted} />
+          </button>
+        </div>
+      </header>
+
+      {/* First-Run Tutorial Cue (positioned quietly in lower lake negative space) */}
+      {hud.showTutorialHint && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none absolute bottom-8 sm:bottom-10 left-0 right-0 z-10 flex justify-center px-6"
+        >
+          <p
+            className={`text-sm sm:text-base font-medium tracking-wide transition-colors duration-100 motion-safe-only ${
+              hud.tutorialSweetSpot ? 'text-[#5eead4]' : 'text-slate-200/90'
+            }`}
+          >
+            {hud.tutorialSweetSpot ? 'Tap now to skip' : 'Tap when the outer ring meets the ripple'}
+          </p>
+        </div>
+      )}
+
+      {/* TITLE SCREEN OVERLAY */}
+      {hud.state === 'TITLE_MENU' && (
+        <section
+          aria-label="Title screen"
+          className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-between px-6 py-16 sm:py-20"
+        >
+          {/* Upper sky negative space with bespoke SVG lockup */}
+          <div className="mt-4 sm:mt-8 flex flex-col items-center text-center">
+            <TitleLockup />
+            <p className="mt-3 max-w-sm text-base sm:text-lg font-normal text-slate-200/95 text-balance">
+              Tap on the ripple to skip farther.
+            </p>
+          </div>
+
+          {/* Lower calm lake CTA + flat control hint */}
+          <div className="pointer-events-auto flex flex-col items-center gap-4 mb-2 sm:mb-4">
+            <button
+              type="button"
+              onClick={() => engineRef.current?.startRun()}
+              className="min-h-[48px] min-w-[180px] rounded-xl bg-[#5eead4] px-8 py-3 font-display text-base font-semibold tracking-wide text-[#05121d] shadow-[0_8px_28px_rgba(94,234,212,0.28)] transition-transform duration-150 hover:bg-[#7af0de] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap shrink-0 motion-safe-only"
+            >
+              Tap to Skip
+            </button>
+            <p className="text-xs sm:text-sm text-slate-400 tracking-wide text-center">
+              Tap or Space to skip · M to mute
+            </p>
+          </div>
+        </section>
+      )}
+
+      {/* PAUSED MODAL */}
+      {hud.state === 'PAUSED' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="paused-title"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-[#040a14]/70 px-5"
+        >
+          <div className="w-full max-w-xs rounded-2xl border border-slate-400/20 bg-[#0b192c] p-6 text-center shadow-2xl">
+            <h2 id="paused-title" className="font-display text-2xl font-semibold text-white">
+              Paused
+            </h2>
+            <p className="mt-1.5 text-sm text-slate-400">
+              Current run <span aria-hidden="true">·</span>{' '}
+              <span className="font-mono-num text-slate-200">{hud.score}</span>{' '}
+              {hud.score === 1 ? 'skip' : 'skips'}
+            </p>
+            <div className="mt-6 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={handleTogglePause}
+                className="min-h-[44px] w-full rounded-xl bg-[#5eead4] px-5 py-2.5 font-display text-sm font-semibold text-[#05121d] transition-colors hover:bg-[#7af0de] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap"
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                data-action="secondary"
+                onClick={() => engineRef.current?.returnToTitle()}
+                className="min-h-[44px] w-full rounded-xl border border-slate-400/20 bg-transparent px-5 py-2.5 text-sm font-medium text-slate-300 transition-colors hover:border-slate-300/40 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap"
+              >
+                Title Screen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GAME OVER MODAL */}
+      {hud.state === 'GAME_OVER' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gameover-title"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-[#040a14]/65 px-5"
+        >
+          <div className="w-full max-w-xs sm:max-w-sm rounded-2xl border border-slate-400/20 bg-[#0b192c] p-6 sm:p-7 text-center shadow-2xl">
+            <p className="text-xs font-medium tracking-wide text-[#fda4af]">
+              Stone sank · {hud.missReason || 'Missed ripple'}
+            </p>
+            <h2
+              id="gameover-title"
+              className="mt-2 font-mono-num text-5xl sm:text-6xl font-bold tracking-tight text-white"
+            >
+              {hud.score}
+            </h2>
+            <p className="mt-1 text-sm text-slate-300">
+              {hud.score === 1 ? 'consecutive skip' : 'consecutive skips'}
+            </p>
+
+            <div className="mt-5 flex items-center justify-center gap-3 border-t border-slate-400/15 pt-4 text-xs sm:text-sm text-slate-300">
+              <span>
+                Best{' '}
+                <strong className="font-mono-num font-semibold text-white">
+                  {hud.bestScore}
+                </strong>
+              </span>
+              {hud.isNewBest && hud.score > 0 && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="font-medium text-[#fcd34d]">New best</span>
+                </>
+              )}
+              {hud.perfectCount > 0 && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span>
+                    <strong className="font-mono-num font-medium text-[#5eead4]">
+                      {hud.perfectCount}
+                    </strong>{' '}
+                    perfect
+                  </span>
+                </>
+              )}
+            </div>
+
+            <div className="mt-6 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.startRun()}
+                className="min-h-[48px] w-full rounded-xl bg-[#5eead4] px-6 py-3 font-display text-base font-semibold text-[#05121d] shadow-[0_8px_24px_rgba(94,234,212,0.22)] transition-transform duration-150 hover:bg-[#7af0de] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap motion-safe-only"
+              >
+                Play Again
+              </button>
+              <button
+                type="button"
+                data-action="secondary"
+                onClick={() => engineRef.current?.returnToTitle()}
+                className="min-h-[44px] w-full rounded-xl border border-slate-400/15 bg-transparent px-5 py-2.5 text-sm font-medium text-slate-300 transition-colors hover:border-slate-300/35 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5eead4] cursor-pointer whitespace-nowrap"
+              >
+                Title Screen
+              </button>
+            </div>
+
+            <p className="mt-3 text-xs text-slate-400">
+              Space or Enter to retry
+            </p>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}
